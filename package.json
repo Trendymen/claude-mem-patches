@@ -1,0 +1,24 @@
+{
+  "name": "claude-mem-patches",
+  "version": "1.0.0",
+  "description": "跨平台（macOS / Windows）claude-mem 运行时补丁与可选后台健康监控工具",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "claude-mem-patches": "./bin/claude-mem-patches.mjs"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "claude-mem",
+    "patch",
+    "prompt-cache",
+    "relay",
+    "macos",
+    "windows"
+  ]
+}

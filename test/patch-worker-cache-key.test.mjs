@@ -507,7 +507,7 @@ test("reconcileWorkerPatches 覆盖全流程：发现、补丁、版本缓存失
     assert.equal(discovered.targets.length, 2);
     assert.equal(discovered.activeDaemonPath, resolveCanonicalPath(cacheWorker));
 
-    // 2. node --check 失败时清理临时文件、回滚清单、原文件不动。
+    // 2. node --check 失败时清理临时文件、回滚清单（无新增条目）、原文件不动。
     failNodeCheck = true;
     const failedCheckRes = await reconcileWorkerPatches({
       homeDir: tmpHome,
@@ -519,6 +519,8 @@ test("reconcileWorkerPatches 覆盖全流程：发现、补丁、版本缓存失
     assert.equal(failedCheckRes.errors.length, 2);
     assert.equal(fs.readFileSync(cacheWorker, "utf8"), sampleCode);
     assert.equal(fs.readdirSync(v1721Dir).some((name) => name.includes(".patch-tmp.")), false);
+    const rolledBackManifest = JSON.parse(fs.readFileSync(path.join(dataDir, "backups/worker-patches/manifest.json"), "utf8"));
+    assert.deepEqual(rolledBackManifest.entries, {});
     failNodeCheck = false;
 
     // 3. 预设一份损坏旧备份，验证 ensureBackup 会检测哈希并重写干净备份；同时测试重启失败保留 pendingRestart。
@@ -606,6 +608,9 @@ test("reconcileWorkerPatches 覆盖全流程：发现、补丁、版本缓存失
     // 6. 模拟磁盘是旧版自家补丁 v2：基于验真的原版备份自动平滑升级到当前 PATCH_VERSION。
     const v2Code = fs.readFileSync(cacheWorker, "utf8").replace(PATCH_MARKER, "/*cmem-relay-cache-key-v2*/");
     fs.writeFileSync(cacheWorker, v2Code, "utf8");
+    // 推进 mtime 避免 Windows 15.6ms 时间戳粒度下与同长 v3 文件误命中缓存。
+    const futureTime = new Date(Date.now() + 2000);
+    fs.utimesSync(cacheWorker, futureTime, futureTime);
     const manifestPath = path.join(backupDir, "manifest.json");
     const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     manifest.entries[resolveCanonicalPath(cacheWorker)].patchedSha256 = sha256Text(v2Code);
@@ -722,11 +727,15 @@ test("policy_changed 全链路：策略切换重打、切回默认字节一致�
   assert.equal(changed.currentFingerprint, "default");
   assert.equal(changed.expectedFingerprint, customPolicy.fingerprint);
 
-  // 异指纹文件若残缺或语法损坏，必须判 incompatible 而非 policy_changed。
+  // 异指纹文件若残缺或语法损坏，以及畸形前缀或未来高版本标记，均必须判 incompatible。
   const brokenMarker = source.replace("temperature:.3", `temperature:.3${customPolicy.marker}`);
   assert.equal(applyCacheKeyPatch(brokenMarker, DEFAULT_RELAY_POLICY).status, "incompatible");
   const syntaxBroken = `${defaultPatched.code}\nfunction (`;
   assert.equal(applyCacheKeyPatch(syntaxBroken, customPolicy).status, "incompatible");
+  const malformedPrefix = source.replace("temperature:.3", "temperature:.3/*cmem-relay-cache-key-v3:cfg-BAD*/");
+  assert.equal(applyCacheKeyPatch(malformedPrefix, DEFAULT_RELAY_POLICY).status, "incompatible");
+  const futureV4 = defaultPatched.code.replace(PATCH_MARKER, "/*cmem-relay-cache-key-v4*/");
+  assert.equal(applyCacheKeyPatch(futureV4, DEFAULT_RELAY_POLICY).status, "incompatible");
 
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cm-policy-switch-"));
   try {
@@ -773,6 +782,9 @@ test("policy_changed 全链路：策略切换重打、切回默认字节一致�
     assert.equal(applyCustom.patchedFiles.length, 1);
     assert.equal(applyCustom.patchedFiles[0].changedPolicyFrom, "default");
     assert.equal(applyCustom.patchedFiles[0].changedPolicyTo, customPolicy.fingerprint);
+    assert.equal(applyCustom.targets[0].status, "patched_now");
+    assert.equal(applyCustom.targets[0].changedPolicyFrom, "default");
+    assert.equal(applyCustom.targets[0].changedPolicyTo, customPolicy.fingerprint);
 
     const customCode = fs.readFileSync(workerFile, "utf8");
     assert.ok(customCode.includes(customPolicy.marker));
@@ -811,8 +823,10 @@ test("policy_changed 全链路：策略切换重打、切回默认字节一致�
     assert.equal(backToDefault.patchedFiles[0].changedPolicyTo, "default");
     assert.equal(sha256Text(fs.readFileSync(workerFile, "utf8")), defaultDiskSha);
 
-    // 5. 缺失备份时切策略必须降级为 incompatible，不改磁盘文件。
+    // 5. 缺失备份时切策略必须降级为 incompatible 且不锁死缓存，补回备份后带 prevPatchState 可立即成功。
     const backupDir = path.join(dataDir, "backups/worker-patches");
+    const savedBackupDir = path.join(tmpHome, "saved-backups");
+    fs.cpSync(backupDir, savedBackupDir, { recursive: true });
     fs.rmSync(backupDir, { recursive: true, force: true });
     const missingBak = await reconcileWorkerPatches({
       homeDir: tmpHome,
@@ -824,6 +838,18 @@ test("policy_changed 全链路：策略切换重打、切回默认字节一致�
     });
     assert.equal(missingBak.incompatibleFiles.length, 1);
     assert.equal(sha256Text(fs.readFileSync(workerFile, "utf8")), defaultDiskSha);
+
+    fs.cpSync(savedBackupDir, backupDir, { recursive: true });
+    const afterRestoreBak = await reconcileWorkerPatches({
+      homeDir: tmpHome,
+      dataDir,
+      claudeDir,
+      dryRun: false,
+      relayPolicy: customPolicy,
+      prevPatchState: missingBak.nextPatchState,
+    });
+    assert.equal(afterRestoreBak.patchedFiles.length, 1);
+    assert.equal(afterRestoreBak.targets[0].cached, false);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -859,27 +885,82 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
     });
     assert.equal(discovered.pidProbeFailed, true);
     assert.equal(discovered.pidAlive, true);
+    assert.equal(discovered.workerPid, process.pid);
     assert.equal(discovered.runningPid, null);
 
+    // 1. 探查超时当轮打补丁时必须自动置 pendingRestart = true，并在重启时携带 workerPid / pendingRestartOldPid。
+    let capturedRestartOldPid = "unset";
+    const firstTimeoutPatch = await reconcileWorkerPatches({
+      homeDir: tmpHome,
+      dataDir,
+      claudeDir,
+      dryRun: false,
+      restartIfNeeded: true,
+      execFile: timeoutExec,
+      restartWorker: async (opts) => {
+        capturedRestartOldPid = opts.oldPid;
+        return { ok: false, oldPid: opts.oldPid, newPid: opts.oldPid, version: "17.2.1", error: "PID 未变化" };
+      },
+    });
+    assert.equal(firstTimeoutPatch.patchedFiles.length, 1);
+    assert.equal(capturedRestartOldPid, process.pid);
+    assert.equal(firstTimeoutPatch.nextPatchState.pendingRestart, true);
+    assert.equal(firstTimeoutPatch.nextPatchState.pendingRestartOldPid, process.pid);
+
+    // 2. 已有 pendingRestart 且再次探查超时但旧 PID 仍存活时保留状态并向 restartWorker 传入原 oldPid。
+    let retryCapturedOldPid = "unset";
     const res = await reconcileWorkerPatches({
       homeDir: tmpHome,
       dataDir,
       claudeDir,
       dryRun: false,
-      restartIfNeeded: false,
+      restartIfNeeded: true,
+      nowMs: Date.now() + 10 * 60_000,
       execFile: timeoutExec,
+      restartWorker: async (opts) => {
+        retryCapturedOldPid = opts.oldPid;
+        return { ok: false, oldPid: opts.oldPid, newPid: opts.oldPid, version: "17.2.1", error: "PID 未变化" };
+      },
       prevPatchState: {
-        files: {},
+        files: firstTimeoutPatch.nextPatchState.files,
         pendingRestart: true,
         pendingRestartOldPid: process.pid,
         lastRestartAttemptAt: 0,
         lastRestartAt: 0,
       },
     });
+    assert.equal(retryCapturedOldPid, process.pid);
     assert.equal(res.nextPatchState.pendingRestart, true);
     assert.equal(res.nextPatchState.pendingRestartOldPid, process.pid);
 
-    // 模拟 Windows 大小写差异键：prevPatchState.files 与 manifest.json 均应命中且不产生重复条目。
+    // 3. 实测 discoverWorkerTargets(platform: "win32") 在多路大小写路径并存时去重为单目标。
+    const cacheDir1721 = path.join(claudeDir, "plugins/cache/thedotmack/claude-mem/17.2.1");
+    fs.mkdirSync(path.join(cacheDir1721, "scripts"), { recursive: true });
+    const cacheWorker = path.join(cacheDir1721, "scripts", "worker-service.cjs");
+    fs.writeFileSync(cacheWorker, buildSampleWorkerBundle(), "utf8");
+    const upperInstallPath = cacheDir1721.toUpperCase();
+    fs.writeFileSync(
+      path.join(claudeDir, "plugins", "installed_plugins.json"),
+      JSON.stringify({
+        plugins: { "claude-mem@thedotmack": [{ installPath: upperInstallPath }] },
+      }),
+    );
+    const winDiscovered = discoverWorkerTargets({
+      platform: "win32",
+      homeDir: tmpHome,
+      dataDir,
+      claudeDir,
+      execFile: () => `"C:\\Users\\demo\\.bun\\bin\\bun.exe" --no-install "${cacheWorker.toUpperCase()}" --daemon`,
+    });
+    const cacheMatches = winDiscovered.targets.filter(
+      (t) => t.realPath.toLowerCase() === resolveCanonicalPath(cacheWorker).toLowerCase(),
+    );
+    assert.equal(cacheMatches.length, 1);
+    assert.equal(cacheMatches[0].isActiveDaemon, true);
+    assert.equal(cacheMatches[0].sources.includes("active-daemon"), true);
+    assert.equal(cacheMatches[0].sources.includes("plugin-cache:17.2.1"), true);
+
+    // 4. 模拟 Windows 大小写差异键：prevPatchState.files 命中，写入失败时 manifest 回滚恢复原大写键，成功时原地迁移无重复。
     const canonicalWorker = resolveCanonicalPath(workerFile);
     const upperKey = canonicalWorker.toUpperCase();
     const stat = fs.statSync(canonicalWorker);
@@ -895,6 +976,7 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
         activeDaemonPath: null,
         activeBunPath: null,
         runningPid: null,
+        workerPid: null,
         pidProbeFailed: false,
         pidAlive: false,
       },
@@ -917,7 +999,6 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
     assert.equal(winCacheHit.targets[0].cached, true);
     assert.equal(winCacheHit.targets[0].status, "patched");
 
-    // manifest.json 中存在大写键时，切换策略应原地迁移为规范路径且不残留重复条目，并可正常还原。
     const backupDir = path.join(dataDir, "backups/worker-patches");
     const manifestPath = path.join(backupDir, "manifest.json");
     const rawManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
@@ -926,7 +1007,37 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
     rawManifest.entries[upperKey] = { ...origEntry, targetPath: upperKey };
     fs.writeFileSync(manifestPath, JSON.stringify(rawManifest, null, 2));
 
+    // 已有大写键条目策略切换时触发 node --check 失败，验证清单回滚保留原大写键且无重复键。
     const customPolicy = parseRelayPolicy("http://127.0.0.1:20300", { explicit: true });
+    const failedWinSwitch = await reconcileWorkerPatches({
+      homeDir: tmpHome,
+      dataDir,
+      claudeDir,
+      platform: "win32",
+      dryRun: false,
+      ignoreCache: true,
+      relayPolicy: customPolicy,
+      execFile: (cmd, args) => {
+        if (cmd === process.execPath && args[0] === "--check") {
+          throw new Error("forced check fail");
+        }
+        return "";
+      },
+      discovered: {
+        targets: [{ path: canonicalWorker, realPath: canonicalWorker, sources: ["marketplace"], isActiveDaemon: false }],
+        activeDaemonPath: null,
+        activeBunPath: null,
+        runningPid: null,
+        workerPid: null,
+        pidProbeFailed: false,
+        pidAlive: false,
+      },
+    });
+    assert.equal(failedWinSwitch.errors.length, 1);
+    const rolledBackWinManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    assert.deepEqual(Object.keys(rolledBackWinManifest.entries), [upperKey]);
+    assert.equal(rolledBackWinManifest.entries[upperKey].patchedSha256, origEntry.patchedSha256);
+
     const winSwitch = await reconcileWorkerPatches({
       homeDir: tmpHome,
       dataDir,
@@ -940,6 +1051,7 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
         activeDaemonPath: null,
         activeBunPath: null,
         runningPid: null,
+        workerPid: null,
         pidProbeFailed: false,
         pidAlive: false,
       },
@@ -948,22 +1060,29 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
     const updatedManifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
     assert.deepEqual(Object.keys(updatedManifest.entries), [canonicalWorker]);
 
-    // 还原时 manifest 用大写键依然能正确匹配并恢复原版。
+    // 还原时 manifest 与 activeDaemonPath 均用大写键，验证大小写不敏感匹配与单独 forceRestart 生效。
     const afterSwitchEntry = updatedManifest.entries[canonicalWorker];
     delete updatedManifest.entries[canonicalWorker];
     updatedManifest.entries[upperKey] = { ...afterSwitchEntry, targetPath: upperKey };
     fs.writeFileSync(manifestPath, JSON.stringify(updatedManifest, null, 2));
 
+    let forceRestartCalled = 0;
     const winRestore = await restoreWorkerPatches({
       homeDir: tmpHome,
       dataDir,
       claudeDir,
       platform: "win32",
+      forceRestart: true,
+      restartWorker: async () => {
+        forceRestartCalled += 1;
+        return { ok: true, oldPid: 1, newPid: 2, version: "17.2.1" };
+      },
       discovered: {
         targets: [{ path: canonicalWorker, realPath: canonicalWorker, sources: ["marketplace"], isActiveDaemon: true }],
-        activeDaemonPath: canonicalWorker,
+        activeDaemonPath: upperKey,
         activeBunPath: null,
         runningPid: null,
+        workerPid: null,
         pidProbeFailed: false,
         pidAlive: false,
       },
@@ -971,6 +1090,7 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
     assert.equal(winRestore.errors.length, 0);
     assert.equal(winRestore.restored.length, 1);
     assert.equal(winRestore.restored[0].isActiveDaemon, true);
+    assert.equal(forceRestartCalled, 1);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -987,16 +1107,20 @@ test("直调 scripts/patch-worker-cache-key.mjs 支持 --apply/--restore/--relay
     const workerFile = path.join(marketDir, "worker-service.cjs");
     fs.writeFileSync(workerFile, buildSampleWorkerBundle(), "utf8");
 
-    const runDirect = (args) => execFileSync(
+    const cleanEnv = {
+      ...process.env,
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      CLAUDE_MEM_RELAY_ORIGINS: "",
+      CLAUDE_MEM_DATA_DIR: "",
+      CLAUDE_CONFIG_DIR: "",
+    };
+    const runRaw = (args) => execFileSync(
       process.execPath,
-      [PATCH_SCRIPT_PATH, "--data-dir", dataDir, "--claude-dir", claudeDir, ...args],
-      {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        env: { ...process.env, HOME: tmpHome, USERPROFILE: tmpHome },
-        windowsHide: true,
-      },
+      [PATCH_SCRIPT_PATH, ...args],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv, windowsHide: true },
     );
+    const runDirect = (args) => runRaw(["--data-dir", dataDir, "--claude-dir", claudeDir, ...args]);
 
     const dryJson = JSON.parse(runDirect([]));
     assert.equal(dryJson.dryRun, true);
@@ -1006,14 +1130,34 @@ test("直调 scripts/patch-worker-cache-key.mjs 支持 --apply/--restore/--relay
     assert.equal(applyJson.patchedCount, 1);
     assert.equal(applyJson.policyFingerprint, parseRelayPolicy("http://127.0.0.1:20200", { explicit: true }).fingerprint);
 
+    const switchBackJson = JSON.parse(runDirect(["--apply"]));
+    assert.equal(switchBackJson.targets[0].status, "patched_now");
+    assert.equal(switchBackJson.targets[0].changedPolicyTo, "default");
+
     const restoreJson = JSON.parse(runDirect(["--restore"]));
     assert.equal(restoreJson.restored.length, 1);
     assert.equal(restoreJson.autoPatchPaused, true);
 
-    // 显式空 --relay 返回退出码 1 并输出明确报错。
+    // 显式空 --relay / 空目录参数 / 互斥参数均返回退出码 1。
     assert.throws(
       () => runDirect(["--relay", ""]),
       (err) => err.status === 1 && /Relay/.test(String(err.stderr || "")),
+    );
+    assert.throws(
+      () => runRaw(["--data-dir", ""]),
+      (err) => err.status === 1 && /--data-dir/.test(String(err.stderr || "")),
+    );
+    assert.throws(
+      () => runRaw(["--claude-dir="]),
+      (err) => err.status === 1 && /--claude-dir/.test(String(err.stderr || "")),
+    );
+    assert.throws(
+      () => runDirect(["--apply", "--restore"]),
+      (err) => err.status === 1 && /不能同时使用/.test(String(err.stderr || "")),
+    );
+    assert.throws(
+      () => runDirect(["--restore", "--relay", "http://127.0.0.1:20200"]),
+      (err) => err.status === 1 && /不能同时使用/.test(String(err.stderr || "")),
     );
 
     // 不兼容目标返回退出码 2。

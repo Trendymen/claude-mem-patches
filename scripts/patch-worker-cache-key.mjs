@@ -28,6 +28,8 @@ export { parseDaemonCommandLine, resolveBunBinary };
 export const PATCH_VERSION = "v3";
 export const PATCH_ENGINE_REV = 4;
 export const PATCH_MARKER = `/*cmem-relay-cache-key-${PATCH_VERSION}*/`;
+const PATCH_MARKER_PREFIX = "/*cmem-relay-cache-key-";
+const CURRENT_PATCH_VERSION_NUM = Number.parseInt(PATCH_VERSION.slice(1), 10);
 const ANY_PATCH_MARKER_RE = /\/\*cmem-relay-cache-key-(v\d+)(?::cfg-([a-f0-9]{8}))?\*\//g;
 const SESSION_KEY_RE_LITERAL = "/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/";
 const DEFAULT_RESTART_COOLDOWN_MS = 5 * 60 * 1000;
@@ -354,8 +356,17 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
 
   const classBody = code.slice(classRange.start, classRange.end + 1);
 
-  // 先识别所有版本的自家补丁标记，避免旧版或异策略补丁与上游代码混淆。
+  // 先识别所有版本的自家补丁标记，同时拦截畸形标记前缀和未来高版本标记。
+  const prefixCount = code.split(PATCH_MARKER_PREFIX).length - 1;
   const anyMarkers = [...code.matchAll(ANY_PATCH_MARKER_RE)];
+  if (prefixCount > 0 && anyMarkers.length !== prefixCount) {
+    return {
+      status: "incompatible",
+      changed: false,
+      code,
+      reason: "检测到畸形或损坏的补丁标记前缀，拒绝自动修改",
+    };
+  }
   if (anyMarkers.length > 0) {
     const versions = [...new Set(anyMarkers.map((m) => m[1]))];
     if (versions.length === 1 && versions[0] === PATCH_VERSION && anyMarkers.length === 1) {
@@ -396,13 +407,22 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
       };
     }
 
-    if (versions.length === 1 && versions[0] !== PATCH_VERSION && anyMarkers.length === 1 && classBody.includes(anyMarkers[0][0])) {
+    if (versions.length === 1 && anyMarkers.length === 1 && classBody.includes(anyMarkers[0][0])) {
+      const verNum = Number.parseInt(versions[0].slice(1), 10);
+      if (Number.isInteger(verNum) && verNum < CURRENT_PATCH_VERSION_NUM) {
+        return {
+          status: "legacy_patched",
+          changed: false,
+          code,
+          legacyVersion: versions[0],
+          reason: `检测到旧版补丁 ${versions[0]}，需从原版备份升级到 ${PATCH_VERSION}`,
+        };
+      }
       return {
-        status: "legacy_patched",
+        status: "incompatible",
         changed: false,
         code,
-        legacyVersion: versions[0],
-        reason: `检测到旧版补丁 ${versions[0]}，需从原版备份升级到 ${PATCH_VERSION}`,
+        reason: `检测到高于当前工具的补丁版本 ${versions[0]}（当前支持 ${PATCH_VERSION}），拒绝降级修改`,
       };
     }
 
@@ -696,16 +716,28 @@ export function writeAutoPatchControl(dataDir, { paused, reason = null, nowMs = 
 function acquirePatchLock(dataDir, nowMs = Date.now()) {
   const lockPath = path.join(dataDir, "state", "worker-patch.lock");
   fs.mkdirSync(path.dirname(lockPath), { recursive: true, mode: 0o700 });
+  const token = crypto.randomBytes(8).toString("hex");
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       const fd = fs.openSync(lockPath, "wx", 0o600);
       try {
-        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: nowMs }) + "\n");
-      } finally {
-        fs.closeSync(fd);
+        fs.writeFileSync(fd, JSON.stringify({ pid: process.pid, token, createdAt: nowMs }) + "\n");
+      } catch (writeErr) {
+        try {
+          fs.closeSync(fd);
+        } catch {
+          // 忽略关闭异常。
+        }
+        try {
+          fs.rmSync(lockPath, { force: true });
+        } catch {
+          // 忽略空锁清理异常。
+        }
+        throw writeErr;
       }
-      return { acquired: true, lockPath };
+      fs.closeSync(fd);
+      return { acquired: true, lockPath, token };
     } catch (err) {
       if (err?.code !== "EEXIST") throw err;
       const existing = readJsonSafe(lockPath);
@@ -733,9 +765,15 @@ function acquirePatchLock(dataDir, nowMs = Date.now()) {
   return { acquired: false, lockPath, holderPid: null };
 }
 
-function releasePatchLock(lockPath) {
+function releasePatchLock(lockPath, token) {
   if (!lockPath) return;
   try {
+    if (token) {
+      const current = readJsonSafe(lockPath);
+      if (current && current.token && current.token !== token) {
+        return;
+      }
+    }
     fs.rmSync(lockPath, { force: true });
   } catch {
     // 忽略锁文件清理失败。
@@ -806,12 +844,14 @@ export function discoverWorkerTargets(options = {}) {
   let activeDaemonPath = null;
   let activeBunPath = null;
   let runningPid = null;
+  let workerPid = null;
   let pidProbeFailed = false;
   let pidAlive = false;
 
   const pidInfo = readJsonSafe(path.join(dataDir, "worker.pid"));
   const pid = Number.isInteger(options.runningPid) ? options.runningPid : pidInfo?.pid;
   if (Number.isSafeInteger(pid) && pid > 0) {
+    workerPid = pid;
     pidAlive = isPidAlive(pid);
     const probe = getProcessCommandLine(pid, { platform, execFile });
     pidProbeFailed = probe.probeFailed;
@@ -867,6 +907,7 @@ export function discoverWorkerTargets(options = {}) {
     activeDaemonPath,
     activeBunPath,
     runningPid,
+    workerPid,
     pidProbeFailed,
     pidAlive,
   };
@@ -1215,6 +1256,7 @@ export async function reconcileWorkerPatches(options = {}) {
       let baseOrigSha256 = currentSha256;
       let upgradedFromLegacy = null;
       let changedPolicyFrom = null;
+      let skipIncompatibleCache = false;
 
       // 识别到旧版补丁或 Relay 策略变更时，基于双哈希验真的原版备份重新应用。
       if (analysis.status === "legacy_patched" || analysis.status === "policy_changed") {
@@ -1231,6 +1273,7 @@ export async function reconcileWorkerPatches(options = {}) {
             if (isLegacy) upgradedFromLegacy = legacyVersion;
             else changedPolicyFrom = fromFingerprint;
           } else {
+            skipIncompatibleCache = true;
             analysis = {
               status: "incompatible",
               changed: false,
@@ -1241,6 +1284,8 @@ export async function reconcileWorkerPatches(options = {}) {
             };
           }
         } else {
+          // 依赖外部备份目录导致的失败不写入文件缓存，方便补回备份后立即重试。
+          skipIncompatibleCache = true;
           analysis = {
             status: "incompatible",
             changed: false,
@@ -1278,18 +1323,20 @@ export async function reconcileWorkerPatches(options = {}) {
       }
 
       if (analysis.status === "incompatible") {
-        const record = {
-          mtimeMs: stat.mtimeMs,
-          size: stat.size,
-          sha256: currentSha256,
-          patchVersion: PATCH_VERSION,
-          engineRev: PATCH_ENGINE_REV,
-          policyFingerprint: policy.fingerprint,
-          status: "incompatible",
-          reason: analysis.reason,
-          checkedAt: nowMs,
-        };
-        nextFiles[target.realPath] = record;
+        if (!skipIncompatibleCache) {
+          const record = {
+            mtimeMs: stat.mtimeMs,
+            size: stat.size,
+            sha256: currentSha256,
+            patchVersion: PATCH_VERSION,
+            engineRev: PATCH_ENGINE_REV,
+            policyFingerprint: policy.fingerprint,
+            status: "incompatible",
+            reason: analysis.reason,
+            checkedAt: nowMs,
+          };
+          nextFiles[target.realPath] = record;
+        }
         incompatibleFiles.push({
           path: target.realPath,
           sha256: currentSha256,
@@ -1406,6 +1453,9 @@ export async function reconcileWorkerPatches(options = {}) {
           origSha256: baseOrigSha256,
           backupPath,
           cached: false,
+          ...(changedPolicyFrom
+            ? { changedPolicyFrom, changedPolicyTo: policy.fingerprint }
+            : {}),
           reason: upgradedFromLegacy
             ? `已基于备份从 ${upgradedFromLegacy} 升级到 ${PATCH_VERSION}`
             : (changedPolicyFrom
@@ -1426,11 +1476,14 @@ export async function reconcileWorkerPatches(options = {}) {
       }
     }
 
-    // 决定是否需要重启 Worker：当前运行中的文件被打补丁、存在待补重启，或显式强制重启。
+    // 决定是否需要重启 Worker：运行中文件被打补丁、探查超时但旧进程存活且本轮打了补丁、存在待补重启或显式强制重启。
     let restartResult = null;
     if (activeDaemonPatched) {
       pendingRestart = true;
       pendingRestartOldPid = discovered.runningPid;
+    } else if (pidUncertain && patchedFiles.length > 0) {
+      pendingRestart = true;
+      pendingRestartOldPid = pendingRestartOldPid ?? discovered.workerPid ?? null;
     }
     const shouldRestart = forceRestart || (restartIfNeeded && (activeDaemonPatched || pendingRestart));
     if (shouldRestart) {
@@ -1445,7 +1498,7 @@ export async function reconcileWorkerPatches(options = {}) {
           homeDir,
           dataDir,
           activeBunPath: discovered.activeBunPath,
-          oldPid: discovered.runningPid,
+          oldPid: discovered.runningPid ?? pendingRestartOldPid,
           workerScript,
           execFile,
         });
@@ -1482,7 +1535,7 @@ export async function reconcileWorkerPatches(options = {}) {
       },
     };
   } finally {
-    if (lockInfo?.acquired) releasePatchLock(lockInfo.lockPath);
+    if (lockInfo?.acquired) releasePatchLock(lockInfo.lockPath, lockInfo.token);
   }
 }
 
@@ -1595,14 +1648,14 @@ export async function restoreWorkerPatches(options = {}) {
     }
 
     let restartResult = null;
-    if (options.restart && (activeDaemonRestored || options.forceRestart)) {
+    if (options.forceRestart || (options.restart && activeDaemonRestored)) {
       const workerScript = discovered.activeDaemonPath || discovered.targets[0]?.realPath || null;
       restartResult = await restartFn({
         platform,
         homeDir,
         dataDir,
         activeBunPath: discovered.activeBunPath,
-        oldPid: discovered.runningPid,
+        oldPid: discovered.runningPid ?? discovered.workerPid ?? null,
         workerScript,
         execFile,
       });
@@ -1610,7 +1663,7 @@ export async function restoreWorkerPatches(options = {}) {
 
     return { restored, skipped, errors, autoPatchPaused, restartResult };
   } finally {
-    if (lockInfo?.acquired) releasePatchLock(lockInfo.lockPath);
+    if (lockInfo?.acquired) releasePatchLock(lockInfo.lockPath, lockInfo.token);
   }
 }
 
@@ -1646,25 +1699,42 @@ function parseDirectCliArgs(argv) {
       opts.relayArgs.push(arg.slice("--relay=".length));
     } else if (arg === "--data-dir") {
       if (i + 1 >= argv.length) throw new Error("--data-dir 缺少参数值");
-      opts.dataDir = argv[++i];
+      const val = argv[++i].trim();
+      if (!val) throw new Error("--data-dir 不能为空");
+      opts.dataDir = val;
     } else if (arg.startsWith("--data-dir=")) {
-      opts.dataDir = arg.slice("--data-dir=".length);
+      const val = arg.slice("--data-dir=".length).trim();
+      if (!val) throw new Error("--data-dir 不能为空");
+      opts.dataDir = val;
     } else if (arg === "--claude-dir") {
       if (i + 1 >= argv.length) throw new Error("--claude-dir 缺少参数值");
-      opts.claudeDir = argv[++i];
+      const val = argv[++i].trim();
+      if (!val) throw new Error("--claude-dir 不能为空");
+      opts.claudeDir = val;
     } else if (arg.startsWith("--claude-dir=")) {
-      opts.claudeDir = arg.slice("--claude-dir=".length);
+      const val = arg.slice("--claude-dir=".length).trim();
+      if (!val) throw new Error("--claude-dir 不能为空");
+      opts.claudeDir = val;
     } else {
       throw new Error(`未知参数: ${arg}`);
     }
+  }
+
+  if (opts.apply && opts.restore) {
+    throw new Error("--apply 与 --restore 不能同时使用");
+  }
+  if (opts.restore && opts.hasRelayFlag) {
+    throw new Error("--restore 与 --relay 不能同时使用");
   }
   return opts;
 }
 
 async function main() {
   const cli = parseDirectCliArgs(process.argv.slice(2));
-  const dataDir = cli.dataDir || process.env.CLAUDE_MEM_DATA_DIR || path.join(os.homedir(), ".claude-mem");
-  const claudeDir = cli.claudeDir || process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude");
+  const envDataDir = String(process.env.CLAUDE_MEM_DATA_DIR ?? "").trim();
+  const envClaudeDir = String(process.env.CLAUDE_CONFIG_DIR ?? "").trim();
+  const dataDir = cli.dataDir || envDataDir || path.join(os.homedir(), ".claude-mem");
+  const claudeDir = cli.claudeDir || envClaudeDir || path.join(os.homedir(), ".claude");
 
   if (cli.restore) {
     const result = await restoreWorkerPatches({

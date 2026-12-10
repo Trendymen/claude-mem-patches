@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -401,6 +401,10 @@ test("工具函数正确拼接探活地址、提取 cause 错误码并脱敏各�
     redactSecrets(sampleAuthLine, ["my-raw-key-9999"]),
     "Authorization: Bearer *** key=*** token=***",
   );
+  assert.equal(
+    redactSecrets('{"api_key": "plain_custom_123", "note": "skipped_job sketchbook"}'),
+    '{"api_key": "***", "note": "skipped_job sketchbook"}',
+  );
   assert.equal(redactSecrets("echo my-raw-key-9999 failed", ["my-raw-key-9999"]), "echo *** failed");
 
   const fetchErr = new TypeError("fetch failed");
@@ -709,15 +713,21 @@ test("CLAUDE_MEM_AUTO_PATCH=false 与 --restore 暂停标记均跳过自动重�
   }
 });
 
-test("runMonitorOnce 转发 claudeDir 与 relayPolicy、处理通知降级与 --log-file 独立轮转写入", async () => {
+test("runMonitorOnce 转发 claudeDir 与 relayPolicy、处理通知降级、--log-file 隔离写入与不可写兜底", async () => {
   const customPolicy = parseRelayPolicy("http://127.0.0.1:20400", { explicit: true });
   let capturedReconcileOpts = null;
   let savedState = null;
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-hm-log-"));
+  const origConsoleLog = console.log;
+  const origConsoleError = console.error;
+  const capturedStdout = [];
+  const capturedStderr = [];
+  console.log = (...a) => capturedStdout.push(a.join(" "));
+  console.error = (...a) => capturedStderr.push(a.join(" "));
+
   try {
     const logFile = path.join(tmpDir, "logs", "health-monitor.log");
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    // 预置超大旧日志触发启动轮转。
     fs.writeFileSync(logFile, "old-log-line-exceeding-threshold\n", "utf8");
 
     const res = await runMonitorOnce({
@@ -738,7 +748,13 @@ test("runMonitorOnce 转发 claudeDir 与 relayPolicy、处理通知降级与 --
       notify: () => ({ delivered: false, skipped: false, degraded: true, reason: "headless" }),
       reconcilePatch: async (opts) => {
         capturedReconcileOpts = opts;
-        return { patchedFiles: [], incompatibleFiles: [], errors: [], nextPatchState: { files: {} } };
+        return {
+          patchedFiles: [],
+          restartResult: null,
+          incompatibleFiles: [{ path: "/mock/worker-service.cjs", sha256: "deg-hash-1", reason: "锚点变化", alreadyNotified: false }],
+          errors: [],
+          nextPatchState: { files: {}, notifiedIncompatibleHashes: {} },
+        };
       },
     });
 
@@ -746,17 +762,54 @@ test("runMonitorOnce 转发 claudeDir 与 relayPolicy、处理通知降级与 --
     assert.equal(capturedReconcileOpts.relayPolicy, customPolicy);
     assert.equal(res.action.type, "alert");
     assert.equal(savedState.status, "alerting");
-    // 旧日志已轮转到 .1，新告警与降级警告均仅写入 logFile。
+    assert.equal(savedState.workerPatch.notifiedIncompatibleHashes["deg-hash-1"], BASE_NOW);
+    assert.equal(capturedStdout.length, 0);
+    assert.equal(capturedStderr.length, 0);
     assert.equal(fs.existsSync(`${logFile}.1`), true);
     const written = fs.readFileSync(logFile, "utf8");
     assert.match(written, /通知降级为仅日志/);
+    assert.match(written, /\[PATCH:patch_incompatible\]/);
     assert.match(written, /\[ALERT\]/);
+
+    // logFile 不可写（指向已有目录）时，日志兜底到 stderr 且不破坏补丁异常隔离与降级状态落盘。
+    const unwritableLogDir = path.join(tmpDir, "existing-dir");
+    fs.mkdirSync(unwritableLogDir, { recursive: true });
+    let unwritableState = null;
+    let collectCalled = false;
+    await runMonitorOnce({
+      dataDir: tmpDir,
+      statePath: path.join(tmpDir, "state", "unwritable-state.json"),
+      logFile: unwritableLogDir,
+      nowMs: BASE_NOW,
+      enableAutoPatch: true,
+      readAutoPatchControl: () => ({ paused: false }),
+      readState: () => unwritableState,
+      saveState: (_p, st) => { unwritableState = st; },
+      reconcilePatch: async () => { throw new Error("patch boom"); },
+      collect: async () => {
+        collectCalled = true;
+        return healthySnapshot({ workerHealth: { ok: false, status: null, error: "ECONNREFUSED" } });
+      },
+      notify: () => ({ delivered: false, skipped: false, degraded: true, reason: "headless" }),
+    });
+    assert.equal(collectCalled, true);
+    assert.equal(unwritableState.status, "alerting");
+    assert.ok(capturedStderr.some((l) => l.includes("patch boom")));
+    assert.ok(capturedStderr.some((l) => l.includes("[ALERT]")));
+
+    // 非法 notifyMode 抛错拒绝。
+    await assert.rejects(
+      () => runMonitorOnce({ dataDir: tmpDir, notifyMode: "off" }),
+      /auto 或 none/,
+    );
   } finally {
+    console.log = origConsoleLog;
+    console.error = origConsoleError;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("直调 scripts/health-monitor.mjs 完整转发参数并将 --log-file 与顶层报错隔离写入文件", () => {
+test("直调 scripts/health-monitor.mjs 完整覆盖 --status/--dry-run/--no-auto-patch/--log-file 与参数边界", () => {
   const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cm-hm-cli-"));
   try {
     const dataDir = path.join(tmpHome, ".claude-mem");
@@ -765,7 +818,6 @@ test("直调 scripts/health-monitor.mjs 完整转发参数并将 --log-file 与�
     const logFile = path.join(dataDir, "logs", "monitor-direct.log");
     fs.mkdirSync(dataDir, { recursive: true });
     fs.mkdirSync(marketDir, { recursive: true });
-    // 指向不存在端口避免连到宿主机真实 Worker。
     fs.writeFileSync(
       path.join(dataDir, "settings.json"),
       JSON.stringify({ CLAUDE_MEM_WORKER_HOST: "127.0.0.1", CLAUDE_MEM_WORKER_PORT: "1" }),
@@ -792,56 +844,85 @@ test("直调 scripts/health-monitor.mjs 完整转发参数并将 --log-file 与�
       CLAUDE_MEM_NOTIFY: "",
     };
 
-    // 1. --status 转发 claudeDir 与 relayPolicy。
-    const statusOut = execFileSync(
+    const runSpawn = (args, extraEnv = {}, cwd = tmpHome) => spawnSync(
       process.execPath,
-      [
-        MONITOR_SCRIPT_PATH,
-        "--status",
-        "--data-dir", dataDir,
-        "--claude-dir", claudeDir,
-        "--relay", "http://127.0.0.1:20500",
-      ],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv, windowsHide: true },
+      [MONITOR_SCRIPT_PATH, ...args],
+      { cwd, encoding: "utf8", env: { ...cleanEnv, ...extraEnv }, windowsHide: true },
     );
-    const statusJson = JSON.parse(statusOut);
+
+    // 1. --status 与 --dry-run 转发 claudeDir、relayPolicy 且 --no-auto-patch 正确反映状态，不改写磁盘文件。
+    const statusRes = runSpawn([
+      "--status",
+      "--no-auto-patch",
+      "--data-dir", dataDir,
+      "--claude-dir", claudeDir,
+      "--relay", "http://127.0.0.1:20500",
+    ]);
+    assert.equal(statusRes.status, 0);
+    const statusJson = JSON.parse(statusRes.stdout);
     assert.equal(statusJson.workerPatch.targets.length, 1);
+    assert.equal(statusJson.workerPatch.autoPatchEnabled, false);
     assert.equal(statusJson.workerPatch.policyFingerprint, parseRelayPolicy("http://127.0.0.1:20500", { explicit: true }).fingerprint);
 
-    // 2. 定时任务模式：--log-file + --notify none + --relay 自动打补丁并将日志写入 logFile，stdout/stderr 保持干净。
-    const runOut = execFileSync(
-      process.execPath,
+    const dryRunRes = runSpawn([
+      "--dry-run",
+      "--data-dir", dataDir,
+      "--claude-dir", claudeDir,
+      "--relay", "http://127.0.0.1:20500",
+    ]);
+    assert.equal(dryRunRes.status, 0);
+    assert.equal(JSON.parse(dryRunRes.stdout).workerPatch.targets[0].status, "unpatched");
+    assert.equal(fs.readFileSync(workerFile, "utf8"), sampleWorker);
+
+    // 2. --no-auto-patch 巡检不改写 worker-service.cjs，且显式 --notify none 可覆盖脏环境变量 CLAUDE_MEM_NOTIFY。
+    const noPatchRun = runSpawn(
       [
-        MONITOR_SCRIPT_PATH,
+        "--no-auto-patch",
         "--data-dir", dataDir,
         "--claude-dir", claudeDir,
-        "--relay", "http://127.0.0.1:20500",
         "--notify", "none",
         "--log-file", logFile,
       ],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv, windowsHide: true },
+      { CLAUDE_MEM_NOTIFY: "dirty-invalid" },
     );
-    assert.equal(runOut, "");
+    assert.equal(noPatchRun.status, 0);
+    assert.equal(noPatchRun.stdout, "");
+    assert.equal(noPatchRun.stderr, "");
+    assert.equal(fs.readFileSync(workerFile, "utf8"), sampleWorker);
+
+    // 3. 定时任务模式：--log-file + --notify none + --relay 自动打补丁并将日志写入 logFile，stdout/stderr 均为空。
+    const runRes = runSpawn([
+      "--data-dir", dataDir,
+      "--claude-dir", claudeDir,
+      "--relay", "http://127.0.0.1:20500",
+      "--notify", "none",
+      "--log-file", logFile,
+    ]);
+    assert.equal(runRes.status, 0);
+    assert.equal(runRes.stdout, "");
+    assert.equal(runRes.stderr, "");
     assert.ok(fs.readFileSync(workerFile, "utf8").includes(parseRelayPolicy("http://127.0.0.1:20500", { explicit: true }).marker));
     assert.ok(fs.readFileSync(logFile, "utf8").includes("[ALERT]"));
 
-    // 3. 传入 --log-file 时顶层参数错误也仅写入 logFile，不污染 stderr。
-    let caughtErr = null;
-    try {
-      execFileSync(
-        process.execPath,
-        [MONITOR_SCRIPT_PATH, "--log-file", logFile, "--relay", ""],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv, windowsHide: true },
-      );
-    } catch (err) {
-      caughtErr = err;
-    }
-    assert.ok(caughtErr);
-    assert.equal(caughtErr.status, 1);
-    assert.equal(String(caughtErr.stderr || ""), "");
-    assert.match(fs.readFileSync(logFile, "utf8"), /\[ERROR\].*Relay/);
+    // 4. 重复 --log-file 取最后一个有效值写入顶层错误；--log-file 缺值不误建 ./--relay 文件。
+    const logA = path.join(dataDir, "logs", "a.log");
+    const logB = path.join(dataDir, "logs", "b.log");
+    const multiLogErr = runSpawn(["--log-file", logA, "--log-file", logB, "--relay", ""]);
+    assert.equal(multiLogErr.status, 1);
+    assert.equal(multiLogErr.stderr, "");
+    assert.equal(fs.existsSync(logA), false);
+    assert.match(fs.readFileSync(logB, "utf8"), /\[ERROR\].*Relay/);
 
-    // 4. --test-notify --notify none 返回成功 JSON。
+    const missingValErr = runSpawn(["--log-file", "--relay", ""]);
+    assert.equal(missingValErr.status, 1);
+    assert.equal(fs.existsSync(path.join(tmpHome, "--relay")), false);
+    assert.match(missingValErr.stderr, /--log-file 缺少参数值/);
+
+    const skippedValErr = runSpawn(["--relay", "--log-file", path.join(dataDir, "logs", "c.log")]);
+    assert.equal(skippedValErr.status, 1);
+    assert.equal(fs.existsSync(path.join(dataDir, "logs", "c.log")), false);
+
+    // 5. --test-notify --notify none 返回成功 JSON。
     const testNotifyNone = JSON.parse(
       execFileSync(
         process.execPath,

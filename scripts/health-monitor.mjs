@@ -13,7 +13,7 @@ import {
   sendNotification,
   writeJsonAtomic,
 } from "./lib/platform.mjs";
-import { DEFAULT_RELAY_POLICY, parseRelayPolicy } from "./lib/relay-policy.mjs";
+import { parseRelayPolicy } from "./lib/relay-policy.mjs";
 import { readAutoPatchControl, reconcileWorkerPatches } from "./patch-worker-cache-key.mjs";
 
 export { buildOsascriptArgs };
@@ -54,8 +54,8 @@ export function redactSecrets(text, extraSecrets = []) {
   }
   return out
     .replace(/\b(Bearer|Basic)\s+[^\s"',;]+/gi, "$1 ***")
-    .replace(/\b(?:ocx_data|sk|AIza)[A-Za-z0-9_-]{8,}\b/g, "***")
-    .replace(/\b(api[_-]?key|token|secret|password)\s*[:=]\s*[^\s"',;&}]+/gi, "$1=***")
+    .replace(/\b(?:ocx_data_|sk[-_]|AIza)[A-Za-z0-9_-]{8,}\b/g, "***")
+    .replace(/(["']?)\b(api[_-]?key|token|secret|password)\1(\s*[:=]\s*)(["']?)[^\s"',;&}]+\4/gi, "$1$2$1$3$4***$4")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -484,14 +484,19 @@ function saveStateAtomic(statePath, state, platform = process.platform) {
   writeJsonAtomic(statePath, state, { platform });
 }
 
-// 将单行文本追加写入日志文件。
-function appendLogLine(logFile, line) {
-  fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
-  fs.appendFileSync(logFile, `${line}\n`, { encoding: "utf8", mode: 0o600 });
+// 将单行文本追加写入日志文件；日志文件不可写时兜底输出到 stderr。
+function writeLogLineWithFallback(logFile, line) {
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(logFile, `${line}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    console.error(line);
+  }
 }
 
 // 采集本机 claude-mem 运行态与端点探活结果。
 export async function collectSnapshot(dataDir = DEFAULT_DATA_DIR, thresholds = DEFAULT_THRESHOLDS) {
+  const cfg = { ...DEFAULT_THRESHOLDS, ...thresholds };
   const nowMs = Date.now();
   const settings = readJsonSafe(path.join(dataDir, "settings.json")) ?? {};
   const observerHealth = readJsonSafe(path.join(dataDir, "observer-health.json"));
@@ -510,8 +515,8 @@ export async function collectSnapshot(dataDir = DEFAULT_DATA_DIR, thresholds = D
   const workerBase = `http://${host}:${port}`;
 
   const [workerHealthRes, processingRes] = await Promise.all([
-    fetchJsonWithTimeout(`${workerBase}/api/health`, {}, thresholds.httpTimeoutMs, knownSecrets),
-    fetchJsonWithTimeout(`${workerBase}/api/processing-status`, {}, thresholds.httpTimeoutMs, knownSecrets),
+    fetchJsonWithTimeout(`${workerBase}/api/health`, {}, cfg.httpTimeoutMs, knownSecrets),
+    fetchJsonWithTimeout(`${workerBase}/api/processing-status`, {}, cfg.httpTimeoutMs, knownSecrets),
   ]);
 
   let endpointProbe = { checked: false, ok: true, status: null, error: null };
@@ -521,12 +526,12 @@ export async function collectSnapshot(dataDir = DEFAULT_DATA_DIR, thresholds = D
     if (probeUrl) {
       const apiKey = String(settings.CLAUDE_MEM_OPENAI_COMPAT_API_KEY ?? "").trim();
       const headers = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
-      const res = await fetchJsonWithTimeout(probeUrl, headers, thresholds.httpTimeoutMs, knownSecrets);
+      const res = await fetchJsonWithTimeout(probeUrl, headers, cfg.httpTimeoutMs, knownSecrets);
       endpointProbe = { checked: true, ok: res.ok, status: res.status, error: res.error };
     }
   }
 
-  const recentLogErrors = scanRecentLogErrors(path.join(dataDir, "logs"), nowMs, thresholds, knownSecrets);
+  const recentLogErrors = scanRecentLogErrors(path.join(dataDir, "logs"), nowMs, cfg, knownSecrets);
   const sanitizedObserverHealth = observerHealth && typeof observerHealth === "object"
     ? {
       ...observerHealth,
@@ -698,6 +703,9 @@ export async function runMonitorOnce(deps = {}) {
   const claudeDir = deps.claudeDir;
   const relayPolicy = deps.relayPolicy;
   const notifyMode = deps.notifyMode ?? (String(process.env.CLAUDE_MEM_NOTIFY ?? "").trim() || "auto");
+  if (notifyMode !== "auto" && notifyMode !== "none") {
+    throw new Error(`notifyMode 仅支持 auto 或 none，收到: ${notifyMode}`);
+  }
   const logFile = deps.logFile ?? null;
   const statePath = deps.statePath ?? path.join(dataDir, "state", "health-monitor-state.json");
   const readState = deps.readState ?? readJsonSafe;
@@ -707,22 +715,26 @@ export async function runMonitorOnce(deps = {}) {
 
   let defaultLog = console.log;
   let defaultLogError = console.error;
+  let rotateErrorMsg = null;
   if (logFile) {
     const rotateRes = rotateLogIfNeeded(logFile, {
       platform,
       ...(deps.logMaxBytes !== undefined ? { maxBytes: deps.logMaxBytes } : {}),
       ...(deps.logKeepFiles !== undefined ? { keepFiles: deps.logKeepFiles } : {}),
     });
-    const writeFileLine = (line) => appendLogLine(logFile, line);
+    const writeFileLine = (line) => writeLogLineWithFallback(logFile, line);
     defaultLog = writeFileLine;
     defaultLogError = writeFileLine;
     if (rotateRes.error) {
-      writeFileLine(`[${new Date(deps.nowMs ?? Date.now()).toISOString()}] [WARN] 日志轮转失败，继续写入: ${rotateRes.error}`);
+      rotateErrorMsg = rotateRes.error;
     }
   }
 
   const log = deps.log ?? defaultLog;
   const logError = deps.logError ?? defaultLogError;
+  if (rotateErrorMsg) {
+    logError(`[${new Date(deps.nowMs ?? Date.now()).toISOString()}] [WARN] 日志轮转失败，继续写入: ${rotateErrorMsg}`);
+  }
   const readPatchControl = deps.readAutoPatchControl ?? readAutoPatchControl;
   const patchControl = readPatchControl(dataDir);
   const enableAutoPatch = (deps.enableAutoPatch ?? (process.env.CLAUDE_MEM_AUTO_PATCH !== "false"))
@@ -754,25 +766,27 @@ export async function runMonitorOnce(deps = {}) {
 
       const patchNotifications = buildPatchNotifications(patchResult, patchNowMs, deps.thresholds);
       for (const item of patchNotifications) {
+        let notifyRes = null;
         try {
-          const notifyRes = notify(item.payload);
-          if (notifyRes && notifyRes.degraded === true) {
-            logError(
-              `[${new Date(patchNowMs).toISOString()}] [WARN] 通知降级为仅日志（${notifyRes.reason || "无桌面通道"}）: ${item.payload.title}`,
-            );
-          }
-          if (nextWorkerPatchState && item.markIncompatibleHashes) {
-            for (const hash of item.markIncompatibleHashes) {
-              nextWorkerPatchState.notifiedIncompatibleHashes[hash] = patchNowMs;
-            }
-          }
-          if (nextWorkerPatchState && item.markErrorAt) {
-            nextWorkerPatchState.lastPatchErrorNotifyAt = item.markErrorAt;
-          }
-          log(`[${new Date(patchNowMs).toISOString()}] [PATCH:${item.kind}] ${item.payload.title}: ${item.payload.body}`);
+          notifyRes = notify(item.payload);
         } catch (patchNotifyErr) {
           logError(`[${new Date(patchNowMs).toISOString()}] [WARN] 发送补丁通知失败: ${formatErrorMessage(patchNotifyErr)}`);
+          continue;
         }
+        if (notifyRes && notifyRes.degraded === true) {
+          logError(
+            `[${new Date(patchNowMs).toISOString()}] [WARN] 通知降级为仅日志（${notifyRes.reason || "无桌面通道"}）: ${item.payload.title}`,
+          );
+        }
+        if (nextWorkerPatchState && item.markIncompatibleHashes) {
+          for (const hash of item.markIncompatibleHashes) {
+            nextWorkerPatchState.notifiedIncompatibleHashes[hash] = patchNowMs;
+          }
+        }
+        if (nextWorkerPatchState && item.markErrorAt) {
+          nextWorkerPatchState.lastPatchErrorNotifyAt = item.markErrorAt;
+        }
+        log(`[${new Date(patchNowMs).toISOString()}] [PATCH:${item.kind}] ${item.payload.title}: ${item.payload.body}`);
       }
     } catch (patchErr) {
       logError(`[${new Date(patchNowMs).toISOString()}] [WARN] 自动补丁巡检异常: ${formatErrorMessage(patchErr)}`);
@@ -786,13 +800,9 @@ export async function runMonitorOnce(deps = {}) {
     : nextState;
 
   if (action.type === "alert" || action.type === "recovery") {
+    let notifyRes = null;
     try {
-      const notifyRes = notify(action);
-      if (notifyRes && notifyRes.degraded === true) {
-        logError(
-          `[${new Date(snapshot.nowMs).toISOString()}] [WARN] 通知降级为仅日志（${notifyRes.reason || "无桌面通道"}）: ${action.title}`,
-        );
-      }
+      notifyRes = notify(action);
     } catch (notifyErr) {
       const fallbackState = {
         ...mergedNextState,
@@ -807,6 +817,11 @@ export async function runMonitorOnce(deps = {}) {
       }
       throw notifyErr;
     }
+    if (notifyRes && notifyRes.degraded === true) {
+      logError(
+        `[${new Date(snapshot.nowMs).toISOString()}] [WARN] 通知降级为仅日志（${notifyRes.reason || "无桌面通道"}）: ${action.title}`,
+      );
+    }
     saveState(statePath, mergedNextState);
     log(`[${new Date(snapshot.nowMs).toISOString()}] [${action.type.toUpperCase()}] ${action.title}: ${action.body}`);
     return { issues, nextState: mergedNextState, action, patchResult };
@@ -816,20 +831,47 @@ export async function runMonitorOnce(deps = {}) {
   return { issues, nextState: mergedNextState, action, patchResult };
 }
 
-// 预读命令行中的 --log-file 参数，确保参数解析出错时也能写入日志文件。
+const MONITOR_VALUE_FLAGS = new Set(["--relay", "--notify", "--log-file", "--data-dir", "--claude-dir"]);
+const MONITOR_ALL_FLAGS = new Set([
+  ...MONITOR_VALUE_FLAGS,
+  "--status",
+  "--dry-run",
+  "--test-notify",
+  "--no-auto-patch",
+]);
+
+// 判断 token 是否是已知命令行选项（防止分离式参数误吞下一个选项）。
+function isOptionToken(token) {
+  if (typeof token !== "string") return false;
+  if (MONITOR_ALL_FLAGS.has(token)) return true;
+  return token.startsWith("--") && token.length > 2;
+}
+
+// 预读命令行中最后一个有效的 --log-file 参数，跳过其他带值选项。
 function peekLogFileFromArgv(argv) {
+  let lastLogFile = null;
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
-    if (arg === "--log-file" && i + 1 < argv.length) {
-      const val = argv[i + 1].trim();
-      return val || null;
+    if (arg === "--log-file") {
+      if (i + 1 < argv.length && !isOptionToken(argv[i + 1])) {
+        const val = argv[i + 1].trim();
+        if (val) lastLogFile = val;
+        i += 1;
+      }
+      continue;
     }
     if (arg.startsWith("--log-file=")) {
       const val = arg.slice("--log-file=".length).trim();
-      return val || null;
+      if (val && !isOptionToken(val)) lastLogFile = val;
+      continue;
+    }
+    if (MONITOR_VALUE_FLAGS.has(arg)) {
+      if (i + 1 < argv.length) {
+        i += 1;
+      }
     }
   }
-  return null;
+  return lastLogFile;
 }
 
 // 解析直调健康监控脚本的命令行参数。
@@ -847,6 +889,13 @@ function parseMonitorCliArgs(argv) {
     claudeDir: null,
   };
 
+  const readSeparatedValue = (flag, nextIndex) => {
+    if (nextIndex >= argv.length || isOptionToken(argv[nextIndex])) {
+      throw new Error(`${flag} 缺少参数值`);
+    }
+    return argv[nextIndex];
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--status") opts.status = true;
@@ -854,20 +903,17 @@ function parseMonitorCliArgs(argv) {
     else if (arg === "--test-notify") opts.testNotify = true;
     else if (arg === "--no-auto-patch") opts.noAutoPatch = true;
     else if (arg === "--relay") {
-      if (i + 1 >= argv.length) throw new Error("--relay 缺少参数值");
       opts.hasRelayFlag = true;
-      opts.relayArgs.push(argv[++i]);
+      opts.relayArgs.push(readSeparatedValue("--relay", ++i));
     } else if (arg.startsWith("--relay=")) {
       opts.hasRelayFlag = true;
       opts.relayArgs.push(arg.slice("--relay=".length));
     } else if (arg === "--notify") {
-      if (i + 1 >= argv.length) throw new Error("--notify 缺少参数值");
-      opts.notifyMode = argv[++i].trim();
+      opts.notifyMode = readSeparatedValue("--notify", ++i).trim();
     } else if (arg.startsWith("--notify=")) {
       opts.notifyMode = arg.slice("--notify=".length).trim();
     } else if (arg === "--log-file") {
-      if (i + 1 >= argv.length) throw new Error("--log-file 缺少参数值");
-      const val = argv[++i].trim();
+      const val = readSeparatedValue("--log-file", ++i).trim();
       if (!val) throw new Error("--log-file 不能为空");
       opts.logFile = val;
     } else if (arg.startsWith("--log-file=")) {
@@ -875,8 +921,7 @@ function parseMonitorCliArgs(argv) {
       if (!val) throw new Error("--log-file 不能为空");
       opts.logFile = val;
     } else if (arg === "--data-dir") {
-      if (i + 1 >= argv.length) throw new Error("--data-dir 缺少参数值");
-      const val = argv[++i].trim();
+      const val = readSeparatedValue("--data-dir", ++i).trim();
       if (!val) throw new Error("--data-dir 不能为空");
       opts.dataDir = val;
     } else if (arg.startsWith("--data-dir=")) {
@@ -884,8 +929,7 @@ function parseMonitorCliArgs(argv) {
       if (!val) throw new Error("--data-dir 不能为空");
       opts.dataDir = val;
     } else if (arg === "--claude-dir") {
-      if (i + 1 >= argv.length) throw new Error("--claude-dir 缺少参数值");
-      const val = argv[++i].trim();
+      const val = readSeparatedValue("--claude-dir", ++i).trim();
       if (!val) throw new Error("--claude-dir 不能为空");
       opts.claudeDir = val;
     } else if (arg.startsWith("--claude-dir=")) {
@@ -908,7 +952,7 @@ async function main() {
   const envDataDir = String(process.env.CLAUDE_MEM_DATA_DIR ?? "").trim();
   const envClaudeDir = String(process.env.CLAUDE_CONFIG_DIR ?? "").trim();
   const envNotify = String(process.env.CLAUDE_MEM_NOTIFY ?? "").trim();
-  if (envNotify && envNotify !== "auto" && envNotify !== "none") {
+  if (!cli.notifyMode && envNotify && envNotify !== "auto" && envNotify !== "none") {
     throw new Error(`CLAUDE_MEM_NOTIFY 仅支持 auto 或 none，收到: ${envNotify}`);
   }
 
@@ -996,11 +1040,8 @@ if (isMainModule(import.meta.url)) {
     const line = `[${new Date().toISOString()}] [ERROR] ${formatErrorMessage(err)}`;
     const logFile = peekLogFileFromArgv(process.argv.slice(2));
     if (logFile) {
-      try {
-        appendLogLine(logFile, line);
-      } catch {
-        console.error(line);
-      }
+      rotateLogIfNeeded(logFile);
+      writeLogLineWithFallback(logFile, line);
     } else {
       console.error(line);
     }

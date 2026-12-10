@@ -20,23 +20,31 @@ const SAMPLE_WORKER_JS = [
 ].join("\n");
 
 function makeIsolatedEnv(tmpHome, extra = {}) {
+  const stripKeys = new Set([
+    "home",
+    "userprofile",
+    "claude_mem_data_dir",
+    "claude_config_dir",
+    "claude_mem_relay_origins",
+    "claude_mem_auto_patch",
+    "claude_mem_notify",
+    "claude_mem_node_path",
+  ]);
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (!stripKeys.has(k.toLowerCase())) env[k] = v;
+  }
   return {
-    ...process.env,
+    ...env,
     HOME: tmpHome,
     USERPROFILE: tmpHome,
-    CLAUDE_MEM_DATA_DIR: "",
-    CLAUDE_CONFIG_DIR: "",
-    CLAUDE_MEM_RELAY_ORIGINS: "",
-    CLAUDE_MEM_AUTO_PATCH: "",
-    CLAUDE_MEM_NOTIFY: "",
-    CLAUDE_MEM_NODE_PATH: "",
     ...extra,
   };
 }
 
-function runCliSubprocess(args, tmpHome, extraEnv = {}) {
+function runCliSubprocess(args, tmpHome, extraEnv = {}, cwd = tmpHome) {
   return spawnSync(process.execPath, [BIN_PATH, ...args], {
-    cwd: tmpHome,
+    cwd,
     encoding: "utf8",
     env: makeIsolatedEnv(tmpHome, extraEnv),
     windowsHide: true,
@@ -94,7 +102,9 @@ test("CLI 拒绝未知子命令、非法参数、空 --relay、低 --interval �
       [["schedule", "install", "--interval", "30", "--dry-run"], /60/],
       [["schedule", "install", "--interval", "60.5", "--dry-run"], /整数|60/],
       [["schedule", "install", "--interval", "abc", "--dry-run"], /整数|60/],
+      [["schedule", "install", "--interval", "9999999999999999999999", "--dry-run"], /整数|之间/],
       [["schedule", "install", "--launcher", "invalid", "--dry-run"], /Windows|vbs|conhost|direct/],
+      [["schedule", "install", "--node-path", "node", "--dry-run"], /绝对路径/],
     ];
 
     if (process.platform !== "win32") {
@@ -105,6 +115,7 @@ test("CLI 拒绝未知子命令、非法参数、空 --relay、低 --interval �
       const res = runCliSubprocess(args, tmpHome);
       assert.equal(res.status, 1, `期望退出码 1: ${args.join(" ")}`);
       assert.match(res.stderr, pattern, `错误输出不匹配: ${args.join(" ")} -> ${res.stderr}`);
+      assert.match(res.stderr, /--help/, `参数错误应附带用法提示: ${args.join(" ")} -> ${res.stderr}`);
     }
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
@@ -179,6 +190,50 @@ test("CLI 补丁全生命周期：status / apply / 幂等 / Relay 策略切换 /
     const incompatApply = runCliSubprocess(["apply", "--json"], tmpHome);
     assert.equal(incompatApply.status, 2);
     assert.equal(JSON.parse(incompatApply.stdout).incompatibleCount, 1);
+
+    // 8. 相对路径 --data-dir / --claude-dir 必须落盘绝对 backupPath，跨工作目录策略切换与还原均成功
+    const dirA = path.join(tmpHome, "cwd-a");
+    const dirB = path.join(tmpHome, "cwd-b");
+    const relDataAbs = path.join(dirA, "rel-data");
+    const relClaudeAbs = path.join(dirA, "rel-claude");
+    const relMarket = path.join(relClaudeAbs, "plugins", "marketplaces", "thedotmack", "plugin", "scripts");
+    fs.mkdirSync(relDataAbs, { recursive: true });
+    fs.mkdirSync(relMarket, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    const relWorker = path.join(relMarket, "worker-service.cjs");
+    fs.writeFileSync(relWorker, SAMPLE_WORKER_JS, "utf8");
+
+    const relApply = runCliSubprocess(
+      ["apply", "--data-dir", "./rel-data", "--claude-dir", "./rel-claude", "--json"],
+      tmpHome,
+      {},
+      dirA,
+    );
+    assert.equal(relApply.status, 0, relApply.stderr);
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(relDataAbs, "backups", "worker-patches", "manifest.json"), "utf8"),
+    );
+    const manifestEntry = Object.values(manifest.entries)[0];
+    assert.equal(path.isAbsolute(manifestEntry.backupPath), true);
+
+    const crossSwitch = runCliSubprocess(
+      ["apply", "--data-dir", relDataAbs, "--claude-dir", relClaudeAbs, "--relay", "http://127.0.0.1:20200", "--json"],
+      tmpHome,
+      {},
+      dirB,
+    );
+    assert.equal(crossSwitch.status, 0, crossSwitch.stderr);
+    assert.equal(JSON.parse(crossSwitch.stdout).patchedCount, 1);
+
+    const crossRestore = runCliSubprocess(
+      ["restore", "--data-dir", relDataAbs, "--claude-dir", relClaudeAbs, "--json"],
+      tmpHome,
+      {},
+      dirB,
+    );
+    assert.equal(crossRestore.status, 0, crossRestore.stderr);
+    assert.equal(JSON.parse(crossRestore.stdout).restored.length, 1);
+    assert.equal(fs.readFileSync(relWorker, "utf8"), SAMPLE_WORKER_JS);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -250,6 +305,23 @@ test("CLI deploy、monitor（含无 --log-file 纯 JSON 隔离与 test-notify）
     assert.ok(monRunNoLogJson.patchResult && monRunNoLogJson.patchResult.patchedFiles.length === 1);
     assert.ok(Array.isArray(monRunNoLogJson.logs) && monRunNoLogJson.logs.length >= 2);
     assert.ok(monRunNoLogJson.logs.some((l) => l.includes("[ALERT]")));
+
+    // 4b. monitor run --log-file 运行期异常时，脱敏错误写入 logFile 且 stderr 为空
+    const errLogFile = path.join(dataDir, "logs", "cli-monitor-err.log");
+    const brokenDataDir = path.join(tmpHome, "broken-data");
+    fs.mkdirSync(path.join(brokenDataDir, "state", "health-monitor-state.json"), { recursive: true });
+    fs.writeFileSync(
+      path.join(brokenDataDir, "settings.json"),
+      JSON.stringify({ CLAUDE_MEM_WORKER_HOST: "127.0.0.1", CLAUDE_MEM_WORKER_PORT: "1" }),
+      "utf8",
+    );
+    const monRunErr = runCliSubprocess(
+      ["monitor", "run", "--notify", "none", "--no-auto-patch", "--data-dir", brokenDataDir, "--log-file", errLogFile],
+      tmpHome,
+    );
+    assert.equal(monRunErr.status, 1);
+    assert.equal(monRunErr.stderr, "");
+    assert.match(fs.readFileSync(errLogFile, "utf8"), /\[ERROR\]/);
 
     // 5. monitor test-notify --notify none（退出码 0）与 CI=true --notify auto（严格模式退出码 1）
     const notifyNone = runCliSubprocess(["monitor", "test-notify", "--notify", "none", "--json"], tmpHome);

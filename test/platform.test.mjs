@@ -572,9 +572,9 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
     "powershell.exe",
   ]);
 
-  // 4. 无桌面/CI/缺少 notify-send 按 strict 分流。
+  // 4. 无桌面/CI/缺少 notify-send 按 strict 分流（CI 键名与值大小写不敏感）。
   assert.equal(
-    sendNotification({ title: "t", body: "b" }, { platform: "darwin", env: { CI: "true" }, strict: false }).degraded,
+    sendNotification({ title: "t", body: "b" }, { platform: "darwin", env: { ci: "TRUE" }, strict: false }).degraded,
     true,
   );
   assert.throws(

@@ -47,17 +47,16 @@ jobs:
           const bin = path.resolve("bin/claude-mem-patches.mjs");
           const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
           const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cm-ci-smoke-"));
-          const env = {
-            ...process.env,
-            HOME: tmpHome,
-            USERPROFILE: tmpHome,
-            CLAUDE_MEM_DATA_DIR: "",
-            CLAUDE_CONFIG_DIR: "",
-            CLAUDE_MEM_RELAY_ORIGINS: "",
-            CLAUDE_MEM_AUTO_PATCH: "",
-            CLAUDE_MEM_NOTIFY: "",
-            CLAUDE_MEM_NODE_PATH: "",
-          };
+          const stripKeys = new Set([
+            "home", "userprofile", "claude_mem_data_dir", "claude_config_dir",
+            "claude_mem_relay_origins", "claude_mem_auto_patch", "claude_mem_notify", "claude_mem_node_path",
+          ]);
+          const env = {};
+          for (const [k, v] of Object.entries(process.env)) {
+            if (!stripKeys.has(k.toLowerCase())) env[k] = v;
+          }
+          env.HOME = tmpHome;
+          env.USERPROFILE = tmpHome;
 
           const run = (args) => spawnSync(process.execPath, [bin, ...args], {
             encoding: "utf8",

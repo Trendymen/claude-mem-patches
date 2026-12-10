@@ -14,11 +14,14 @@ import {
 import {
   collectSnapshot,
   evaluateHealth,
+  formatErrorMessage,
+  redactSecrets,
   runMonitorOnce,
 } from "../scripts/health-monitor.mjs";
 import { parseRelayPolicy } from "../scripts/lib/relay-policy.mjs";
 import {
   isMainModule,
+  rotateLogIfNeeded,
   sendNotification,
 } from "../scripts/lib/platform.mjs";
 import {
@@ -73,6 +76,51 @@ function isCliOptionToken(token) {
   if (typeof token !== "string") return false;
   if (token === "-h" || token === "-v") return true;
   return token.startsWith("--") && token.length > 2;
+}
+
+function isStrictPlatformAbsolute(filePath, platform) {
+  if (typeof filePath !== "string" || !filePath.trim()) return false;
+  if (platform === "win32") {
+    return /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+[\\/][^\\/]+)/.test(filePath);
+  }
+  return path.posix.isAbsolute(filePath);
+}
+
+function normalizeCliPath(rawPath, platform) {
+  if (isStrictPlatformAbsolute(rawPath, platform) || path.isAbsolute(rawPath)) {
+    return rawPath;
+  }
+  return path.resolve(rawPath);
+}
+
+function writeCliLogLineWithFallback(logFile, line, fallbackStderr) {
+  try {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true, mode: 0o700 });
+    fs.appendFileSync(logFile, `${line}\n`, { encoding: "utf8", mode: 0o600 });
+  } catch {
+    fallbackStderr(`${line}\n`);
+  }
+}
+
+function redactErrorMultiline(message) {
+  return String(message ?? "")
+    .split("\n")
+    .map((line) => redactSecrets(line))
+    .join("\n");
+}
+
+function parseRelayPolicyForCli(opts, env) {
+  try {
+    return parseRelayPolicy(
+      opts.hasRelayFlag ? opts.relayArgs : undefined,
+      { explicit: opts.hasRelayFlag, envValue: getEnvTrimmed(env, "CLAUDE_MEM_RELAY_ORIGINS") },
+    );
+  } catch (err) {
+    if (opts.hasRelayFlag) {
+      throw new CliUsageError(err instanceof Error ? err.message : String(err));
+    }
+    throw err;
+  }
 }
 
 class CliUsageError extends Error {
@@ -139,7 +187,7 @@ const COMMAND_SPECS = {
     values: new Set(["--data-dir"]),
   },
   "monitor status": {
-    booleans: new Set(["--no-auto-patch", "--json"]),
+    booleans: new Set(["--json"]),
     values: new Set(["--relay", "--data-dir", "--claude-dir"]),
   },
   "monitor run": {
@@ -278,16 +326,39 @@ function resolveNotifyMode(opts, env) {
   return envNotify || "auto";
 }
 
+const MAX_SCHEDULE_INTERVAL_SECONDS = 86400 * 31;
+
 function parseIntervalOption(intervalRaw) {
   if (intervalRaw === null) return MIN_SCHEDULE_INTERVAL_SECONDS;
   if (!/^\d+$/.test(intervalRaw)) {
     throw new CliUsageError(`--interval 必须是不少于 ${MIN_SCHEDULE_INTERVAL_SECONDS} 的整数秒，收到: ${intervalRaw}`);
   }
-  const value = Number.parseInt(intervalRaw, 10);
-  if (value < MIN_SCHEDULE_INTERVAL_SECONDS) {
-    throw new CliUsageError(`--interval 必须不少于 ${MIN_SCHEDULE_INTERVAL_SECONDS} 秒，收到: ${value}`);
+  const value = Number(intervalRaw);
+  if (!Number.isSafeInteger(value) || value < MIN_SCHEDULE_INTERVAL_SECONDS || value > MAX_SCHEDULE_INTERVAL_SECONDS) {
+    throw new CliUsageError(
+      `--interval 必须是 ${MIN_SCHEDULE_INTERVAL_SECONDS} 到 ${MAX_SCHEDULE_INTERVAL_SECONDS} 之间的整数秒，收到: ${intervalRaw}`,
+    );
   }
   return value;
+}
+
+function validateLauncherOptionForCli(opts, platform) {
+  if (!opts.hasLauncherFlag) return undefined;
+  if (platform !== "win32") {
+    throw new CliUsageError("--launcher 选项仅在 Windows 平台有效");
+  }
+  if (opts.launcher !== "vbs" && opts.launcher !== "conhost" && opts.launcher !== "direct") {
+    throw new CliUsageError(`--launcher 仅支持 vbs、conhost 或 direct，收到: ${opts.launcher}`);
+  }
+  return opts.launcher;
+}
+
+function validateNodePathOptionForCli(opts, platform) {
+  if (!opts.hasNodePathFlag) return undefined;
+  if (!isStrictPlatformAbsolute(opts.nodePath, platform)) {
+    throw new CliUsageError(`--node-path 必须是有效的绝对路径，收到: ${opts.nodePath}`);
+  }
+  return opts.nodePath;
 }
 
 function formatPatchSummary(title, payload, relayPolicy) {
@@ -507,15 +578,16 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
     const envDataDir = getEnvTrimmed(env, "CLAUDE_MEM_DATA_DIR");
     const envClaudeDir = getEnvTrimmed(env, "CLAUDE_CONFIG_DIR");
-    const dataDir = opts.dataDir || envDataDir || path.join(homeDir, ".claude-mem");
-    const claudeDir = opts.claudeDir || envClaudeDir || path.join(homeDir, ".claude");
+    const dataDir = normalizeCliPath(opts.dataDir || envDataDir || path.join(homeDir, ".claude-mem"), platform);
+    const claudeDir = normalizeCliPath(opts.claudeDir || envClaudeDir || path.join(homeDir, ".claude"), platform);
+    const explicitClaudeDir = opts.claudeDir || envClaudeDir
+      ? normalizeCliPath(opts.claudeDir || envClaudeDir, platform)
+      : undefined;
+    const logFile = opts.logFile ? normalizeCliPath(opts.logFile, platform) : null;
 
     if (commandKey === "status" || commandKey === "apply") {
       const isApply = commandKey === "apply";
-      const relayPolicy = parseRelayPolicy(
-        opts.hasRelayFlag ? opts.relayArgs : undefined,
-        { explicit: opts.hasRelayFlag, envValue: getEnvTrimmed(env, "CLAUDE_MEM_RELAY_ORIGINS") },
-      );
+      const relayPolicy = parseRelayPolicyForCli(opts, env);
 
       const result = await reconcileWorkerPatches({
         platform,
@@ -611,10 +683,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     }
 
     if (commandKey === "monitor status") {
-      const relayPolicy = parseRelayPolicy(
-        opts.hasRelayFlag ? opts.relayArgs : undefined,
-        { explicit: opts.hasRelayFlag, envValue: getEnvTrimmed(env, "CLAUDE_MEM_RELAY_ORIGINS") },
-      );
+      const relayPolicy = parseRelayPolicyForCli(opts, env);
       const statePath = path.join(dataDir, "state", "health-monitor-state.json");
       const prevState = readJsonSafe(statePath);
       const patchControl = readAutoPatchControl(dataDir);
@@ -631,7 +700,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         }),
       ]);
       const { issues, nextState, action } = evaluateHealth(snapshot, prevState);
-      const autoPatchFlag = !opts.noAutoPatch && getEnvTrimmed(env, "CLAUDE_MEM_AUTO_PATCH") !== "false";
+      const autoPatchFlag = getEnvTrimmed(env, "CLAUDE_MEM_AUTO_PATCH") !== "false";
       const payload = {
         checkedAt: new Date(snapshot.nowMs).toISOString(),
         provider: snapshot.configuredProvider,
@@ -668,18 +737,11 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
     if (commandKey === "monitor run") {
       const notifyMode = resolveNotifyMode(opts, env);
-      const relayPolicy = parseRelayPolicy(
-        opts.hasRelayFlag ? opts.relayArgs : undefined,
-        { explicit: opts.hasRelayFlag, envValue: getEnvTrimmed(env, "CLAUDE_MEM_RELAY_ORIGINS") },
-      );
+      const relayPolicy = parseRelayPolicyForCli(opts, env);
       const statePath = path.join(dataDir, "state", "health-monitor-state.json");
       const capturedLogs = [];
       const capturedWarnings = [];
-      const enableAutoPatch = opts.noAutoPatch
-        ? false
-        : getEnvTrimmed(env, "CLAUDE_MEM_AUTO_PATCH") === "false"
-          ? false
-          : undefined;
+      const enableAutoPatch = !opts.noAutoPatch && getEnvTrimmed(env, "CLAUDE_MEM_AUTO_PATCH") !== "false";
 
       const monitorDeps = {
         platform,
@@ -692,8 +754,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         notify: (payload) => sendNotification(payload, { notifyMode, strict: false, platform, env }),
       };
 
-      if (opts.logFile) {
-        monitorDeps.logFile = opts.logFile;
+      if (logFile) {
+        monitorDeps.logFile = logFile;
       } else if (opts.json) {
         // --json 且未指定 --log-file 时将运行日志收集到 JSON 字段，确保 stdout 保持单一合法 JSON。
         monitorDeps.log = (line) => capturedLogs.push(line);
@@ -703,19 +765,31 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         monitorDeps.logError = (line) => stderr(`${line}\n`);
       }
 
-      const result = await runMonitorOnce(monitorDeps);
+      let result;
+      try {
+        result = await runMonitorOnce(monitorDeps);
+      } catch (runErr) {
+        if (logFile) {
+          const line = `[${new Date().toISOString()}] [ERROR] ${formatErrorMessage(runErr)}`;
+          rotateLogIfNeeded(logFile, { platform });
+          writeCliLogLineWithFallback(logFile, line, stderr);
+          return 1;
+        }
+        throw runErr;
+      }
+
       if (opts.json) {
         const payload = {
           checkedAt: new Date().toISOString(),
-          ...(opts.logFile ? { logFile: opts.logFile } : {}),
+          ...(logFile ? { logFile } : {}),
           issues: result.issues,
           action: result.action,
           patchResult: result.patchResult,
           state: result.nextState,
-          ...(!opts.logFile ? { logs: capturedLogs, warnings: capturedWarnings } : {}),
+          ...(!logFile ? { logs: capturedLogs, warnings: capturedWarnings } : {}),
         };
         stdout(`${JSON.stringify(payload, null, 2)}\n`);
-      } else if (!opts.logFile) {
+      } else if (!logFile) {
         stdout(`巡检完成: 问题数 ${result.issues.length}，动作 ${result.action.type}\n`);
       }
       return 0;
@@ -746,23 +820,22 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
     if (commandKey === "schedule install") {
       const intervalSeconds = parseIntervalOption(opts.intervalRaw);
       const notifyMode = resolveNotifyMode(opts, env);
-      const relayPolicy = parseRelayPolicy(
-        opts.hasRelayFlag ? opts.relayArgs : undefined,
-        { explicit: opts.hasRelayFlag, envValue: getEnvTrimmed(env, "CLAUDE_MEM_RELAY_ORIGINS") },
-      );
+      const launcher = validateLauncherOptionForCli(opts, platform);
+      const nodePath = validateNodePathOptionForCli(opts, platform);
+      const relayPolicy = parseRelayPolicyForCli(opts, env);
       const res = installSchedule({
         platform,
         env,
         homeDir,
         dataDir,
-        claudeDir: opts.claudeDir || envClaudeDir || undefined,
+        claudeDir: explicitClaudeDir,
         intervalSeconds,
         noDeploy: opts.noDeploy,
         relayPolicy,
         notifyMode,
         noAutoPatch: opts.noAutoPatch,
-        ...(opts.hasNodePathFlag ? { nodePath: opts.nodePath } : {}),
-        ...(opts.hasLauncherFlag ? { launcher: opts.launcher } : {}),
+        ...(nodePath !== undefined ? { nodePath } : {}),
+        ...(launcher !== undefined ? { launcher } : {}),
         dryRun: opts.dryRun,
       });
       if (opts.json) {
@@ -806,8 +879,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
     throw new CliUsageError(`未知子命令: ${commandKey}`);
   } catch (err) {
-    const message = err instanceof Error ? err.message : String(err);
-    stderr(`错误: ${message}\n`);
+    const rawMessage = err instanceof Error ? err.message : String(err);
+    stderr(`错误: ${redactErrorMultiline(rawMessage)}\n`);
     if (err instanceof CliUsageError) {
       stderr(`提示: 运行 claude-mem-patches --help 查看完整用法。\n`);
     }

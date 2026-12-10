@@ -747,7 +747,9 @@ export function sendNotification(payload = {}, options = {}) {
   const env = options.env ?? process.env;
   const execFile = options.execFile ?? execFileSync;
 
-  if (env.CI === "true" || env.GITHUB_ACTIONS === "true") {
+  const isCi = getEnvCaseInsensitive(env, ["CI"]).toLowerCase() === "true"
+    || getEnvCaseInsensitive(env, ["GITHUB_ACTIONS"]).toLowerCase() === "true";
+  if (isCi) {
     if (strict) {
       throw new Error("当前处于 CI 非交互环境，无法发送桌面通知");
     }
@@ -766,7 +768,7 @@ export function sendNotification(payload = {}, options = {}) {
     const sessionName = getEnvCaseInsensitive(env, ["SESSIONNAME"]).toLowerCase();
     if (sessionName === "services") {
       if (strict) {
-        throw new Error("当前 Windows 处于无桌面或 CI 非交互会话，无法发送桌面通知");
+        throw new Error("当前 Windows 处于无桌面服务会话，无法发送桌面通知");
       }
       return { delivered: false, skipped: false, degraded: true, reason: "non_interactive_session" };
     }

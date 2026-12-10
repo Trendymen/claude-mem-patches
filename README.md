@@ -79,7 +79,7 @@ node bin/claude-mem-patches.mjs schedule install --launcher conhost
 | `apply` | 备份原版并应用补丁，解除 `restore` 暂停 | `--restart`、`--force-restart`、`--relay`、`--json` |
 | `restore` | 校验备份哈希并还原原版，默认暂停后台重打 | `--restart`、`--force`、`--force-restart`、`--keep-auto-patch`、`--json` |
 | `deploy` | 按固定 5 文件白名单同步运行脚本到 `<dataDir>/scripts/` | `--dry-run`、`--data-dir`、`--json` |
-| `monitor status` | 只读采集健康快照、补丁状态与计划动作 | `--relay`、`--no-auto-patch`、`--json` |
+| `monitor status` | 只读采集健康快照、补丁状态与计划动作 | `--relay`、`--data-dir`、`--claude-dir`、`--json` |
 | `monitor run` | 执行一轮完整巡检（补丁 + 健康 + 通知 + 日志轮转） | `--relay`、`--notify <auto\|none>`、`--no-auto-patch`、`--log-file <path>`、`--json` |
 | `monitor test-notify` | 发送一条平台原生测试通知 | `--notify <auto\|none>`、`--json` |
 | `schedule install` | 部署脚本并安装 OS 定时巡检任务 | `--interval <sec>`、`--no-deploy`、`--relay`、`--notify`、`--no-auto-patch`、`--node-path`、`--launcher`、`--dry-run`、`--json` |

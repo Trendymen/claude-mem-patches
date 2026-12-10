@@ -514,6 +514,7 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
     { title: "测试标题", subtitle: "副标题", body: "正文", sound: "Glass" },
     {
       platform: "darwin",
+      env: {},
       execFile: (cmd, args, opts) => {
         macCall = { cmd, args, opts };
       },
@@ -572,6 +573,14 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
   ]);
 
   // 4. 无桌面/CI/缺少 notify-send 按 strict 分流。
+  assert.equal(
+    sendNotification({ title: "t", body: "b" }, { platform: "darwin", env: { CI: "true" }, strict: false }).degraded,
+    true,
+  );
+  assert.throws(
+    () => sendNotification({ title: "t", body: "b" }, { platform: "darwin", env: { CI: "true" }, strict: true }),
+    /CI|非交互|桌面/,
+  );
   assert.equal(
     sendNotification({ title: "t", body: "b" }, { platform: "win32", env: { CI: "true" }, strict: false }).degraded,
     true,
@@ -647,6 +656,7 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
       { title: "t", body: "b" },
       {
         platform: "darwin",
+        env: {},
         strict: false,
         execFile: () => {
           throw new Error("osascript failed");

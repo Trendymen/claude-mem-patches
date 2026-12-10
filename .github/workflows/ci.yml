@@ -1,0 +1,92 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }} / Node ${{ matrix.node-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        node-version: [20, 22]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Print Node.js version
+        run: node --version
+
+      - name: Run unit and sanitization test suite
+        run: npm test
+
+      - name: Run cross-platform CLI smoke checks
+        shell: bash
+        run: |
+          node --input-type=module <<'EOF'
+          import assert from "node:assert/strict";
+          import fs from "node:fs";
+          import os from "node:os";
+          import path from "node:path";
+          import { spawnSync } from "node:child_process";
+
+          const bin = path.resolve("bin/claude-mem-patches.mjs");
+          const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+          const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cm-ci-smoke-"));
+          const env = {
+            ...process.env,
+            HOME: tmpHome,
+            USERPROFILE: tmpHome,
+            CLAUDE_MEM_DATA_DIR: "",
+            CLAUDE_CONFIG_DIR: "",
+            CLAUDE_MEM_RELAY_ORIGINS: "",
+            CLAUDE_MEM_AUTO_PATCH: "",
+            CLAUDE_MEM_NOTIFY: "",
+            CLAUDE_MEM_NODE_PATH: "",
+          };
+
+          const run = (args) => spawnSync(process.execPath, [bin, ...args], {
+            encoding: "utf8",
+            env,
+            windowsHide: true,
+          });
+
+          try {
+            const help = run(["--help"]);
+            assert.equal(help.status, 0, help.stderr);
+            assert.ok(help.stdout.includes("claude-mem-patches"));
+
+            const ver = run(["--version"]);
+            assert.equal(ver.status, 0, ver.stderr);
+            assert.equal(ver.stdout.trim(), pkg.version);
+
+            const st = run(["status", "--json"]);
+            assert.equal(st.status, 0, st.stderr);
+            assert.equal(Array.isArray(JSON.parse(st.stdout).targets), true);
+
+            const dep = run(["deploy", "--dry-run", "--json"]);
+            assert.equal(dep.status, 0, dep.stderr);
+            assert.equal(JSON.parse(dep.stdout).files.length, 5);
+
+            const sched = run(["schedule", "install", "--dry-run", "--json"]);
+            assert.equal(sched.status, 0, sched.stderr);
+            assert.equal(JSON.parse(sched.stdout).dryRun, true);
+            console.log("CLI smoke checks passed on", process.platform, process.version);
+          } finally {
+            fs.rmSync(tmpHome, { recursive: true, force: true });
+          }
+          EOF

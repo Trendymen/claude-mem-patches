@@ -747,6 +747,13 @@ export function sendNotification(payload = {}, options = {}) {
   const env = options.env ?? process.env;
   const execFile = options.execFile ?? execFileSync;
 
+  if (env.CI === "true" || env.GITHUB_ACTIONS === "true") {
+    if (strict) {
+      throw new Error("当前处于 CI 非交互环境，无法发送桌面通知");
+    }
+    return { delivered: false, skipped: false, degraded: true, reason: "non_interactive_session" };
+  }
+
   if (platform === "darwin") {
     execFile("/usr/bin/osascript", buildOsascriptArgs(payload ?? {}), {
       stdio: "pipe",
@@ -756,9 +763,8 @@ export function sendNotification(payload = {}, options = {}) {
   }
 
   if (platform === "win32") {
-    const isCi = env.CI === "true" || env.GITHUB_ACTIONS === "true";
     const sessionName = getEnvCaseInsensitive(env, ["SESSIONNAME"]).toLowerCase();
-    if (isCi || sessionName === "services") {
+    if (sessionName === "services") {
       if (strict) {
         throw new Error("当前 Windows 处于无桌面或 CI 非交互会话，无法发送桌面通知");
       }

@@ -110,9 +110,29 @@ test("自定义多 origin、端口范围、IPv6 与默认端口生成精确边�
   assert.equal(compiledInVm.test("http://10.0.0.5:8080@evil.com/v1"), false);
 });
 
-test("非法 Relay 输入（路径、查询串、凭据、非法协议、超大端口范围、正则元字符）全部拒绝", () => {
+test("非法 Relay 输入（路径、反斜杠、通配符主机、Shell 字符、凭据、非法协议与端口）全部拒绝", () => {
   const invalidCases = [
     ["http://localhost:10100/v1", /路径|origin/],
+    ["http://localhost//", /路径|origin/],
+    ["http://localhost\\", /反斜杠/],
+    ["http://localhost\\/", /反斜杠/],
+    ["http://\\localhost:10100", /反斜杠/],
+    ["\\localhost:10100", /反斜杠/],
+    ["http://*.example.com:8080", /主机名/],
+    ["http://10.0.0.*:8080", /主机名/],
+    ["http://localhost.*:10100", /主机名/],
+    ["http://(localhost):8080", /主机名/],
+    ["http://localhost+:8080", /主机名/],
+    ["http://localhost$:8080", /主机名/],
+    ['http://a"b:8080', /主机名/],
+    ["http://a'b:8080", /主机名/],
+    ["http://a;b:8080", /主机名/],
+    ["http://a&b:8080", /主机名/],
+    ["http://a`b:8080", /主机名/],
+    ["http://.:8080", /主机名/],
+    ["http://..:8080", /主机名/],
+    ["http://a..b.com:8080", /主机名/],
+    ["http://-bad-.example.com:8080", /主机名/],
     ["http://localhost:10100?a=1", /查询|origin/],
     ["http://localhost:10100#top", /片段|origin/],
     ["http://u:p@localhost:10100", /凭据|origin/],
@@ -121,6 +141,8 @@ test("非法 Relay 输入（路径、查询串、凭据、非法协议、超大�
     ["localhost:10101-10100", /端口范围/],
     ["localhost:10000-10064", /上限|64/],
     ["localhost:0", /端口/],
+    ["localhost:080", /端口/],
+    ["localhost:010100", /端口/],
     ["localhost:70000", /端口/],
     ["localhost:10100|evil.com", /非法|格式|端口/],
     ["localhost:10100/v1", /路径|origin/],
@@ -134,7 +156,38 @@ test("非法 Relay 输入（路径、查询串、凭据、非法协议、超大�
     );
   }
 
-  // 边界值验证：刚好 64 个端口应允许。
+  // 非法参数类型不静默回退默认策略，options 为 null 正常兜底。
+  assert.throws(() => parseRelayPolicy(123), /字符串/);
+  assert.throws(() => parseRelayPolicy(true), /字符串/);
+  assert.throws(() => parseRelayPolicy({}), /字符串/);
+  assert.throws(() => parseRelayPolicy(undefined, { envValue: 123 }), /字符串/);
+  assert.throws(() => parseRelayPolicy(undefined, "bad-options"), /options/);
+  assert.equal(parseRelayPolicy(undefined, null), DEFAULT_RELAY_POLICY);
+
+  // 边界值验证：单端口区间、跨越 80/443、省略协议双展开、IDN Punycode、末尾单根斜杠与往返幂等。
   const maxSpan = parseRelayPolicy("http://127.0.0.1:10000-10063", { explicit: true });
   assert.equal(maxSpan.origins.length, 64);
+
+  const edgePolicy = parseRelayPolicy(
+    "localhost:20200,http://127.0.0.1:10100-10100/,http://10.0.0.1:79-81,https://中文.example.com/",
+    { explicit: true },
+  );
+  assert.deepEqual(edgePolicy.origins, [
+    "http://10.0.0.1",
+    "http://10.0.0.1:79",
+    "http://10.0.0.1:81",
+    "http://127.0.0.1:10100",
+    "http://localhost:20200",
+    "https://localhost:20200",
+    "https://xn--fiq228c.example.com",
+  ]);
+  assert.equal(edgePolicy.urlRegex.test("http://10.0.0.1/v1"), true);
+  assert.equal(edgePolicy.urlRegex.test("http://10.0.0.1:80/v1"), true);
+  assert.equal(edgePolicy.urlRegex.test("https://xn--fiq228c.example.com:443/v1"), true);
+
+  const roundTrip = parseRelayPolicy(formatRelayCliSpec(edgePolicy), { explicit: true });
+  assert.equal(roundTrip.fingerprint, edgePolicy.fingerprint);
+  assert.deepEqual(roundTrip.origins, edgePolicy.origins);
+  assert.equal(roundTrip.urlRegexLiteral, edgePolicy.urlRegexLiteral);
+  assert.equal(parseRelayPolicy(DEFAULT_RELAY_SPEC, { explicit: true }), DEFAULT_RELAY_POLICY);
 });

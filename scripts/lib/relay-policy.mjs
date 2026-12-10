@@ -45,6 +45,29 @@ function parsePortNumber(text, rawToken) {
   return num;
 }
 
+// 校验经 new URL() 归一化后的主机名，拦截通配符、空标签与 Shell/正则元字符。
+function assertValidHostname(hostname, rawToken) {
+  if (!hostname) {
+    throw new Error(`Relay 主机名不能为空: ${rawToken}`);
+  }
+  if (hostname.startsWith("[")) {
+    if (!/^\[[0-9a-f:]+\]$/.test(hostname)) {
+      throw new Error(`Relay IPv6 主机名非法: ${rawToken}`);
+    }
+    return;
+  }
+  const cleanHost = hostname.endsWith(".") ? hostname.slice(0, -1) : hostname;
+  if (!cleanHost || cleanHost.length > 253 || cleanHost.endsWith(".")) {
+    throw new Error(`Relay 主机名格式非法: ${rawToken}`);
+  }
+  const labels = cleanHost.split(".");
+  for (const label of labels) {
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) {
+      throw new Error(`Relay 主机名包含非法字符或空标签: ${rawToken}`);
+    }
+  }
+}
+
 // 将单条 Relay 规格拆分为已通过 new URL() 校验的标准 origin 列表。
 function expandRelayToken(rawToken) {
   const token = rawToken.trim();
@@ -53,6 +76,9 @@ function expandRelayToken(rawToken) {
   }
   if (/\s/.test(token)) {
     throw new Error(`Relay 地址格式非法（不能含空白字符）: ${token}`);
+  }
+  if (token.includes("\\")) {
+    throw new Error(`Relay 地址格式非法（不能含反斜杠）: ${token}`);
   }
   if (token.includes("@")) {
     throw new Error(`Relay 仅支持 origin，禁止包含用户名或密码凭据: ${token}`);
@@ -173,6 +199,7 @@ function expandRelayToken(rawToken) {
       if ((parsed.pathname !== "" && parsed.pathname !== "/") || parsed.search || parsed.hash) {
         throw new Error(`Relay 仅支持 origin（不能含路径、查询或片段）: ${token}`);
       }
+      assertValidHostname(parsed.hostname, token);
       expanded.push(parsed.origin);
     }
   }
@@ -234,7 +261,18 @@ function collectRawTokens(raw) {
  * @returns {{ isDefault: boolean, fingerprint: string, marker: string, origins: readonly string[], urlRegexLiteral: string, urlRegex: RegExp, cliSpec: string }}
  */
 export function parseRelayPolicy(input, options = {}) {
-  const explicit = options.explicit === true;
+  if (options !== undefined && options !== null && (typeof options !== "object" || Array.isArray(options))) {
+    throw new Error("Relay 策略选项 options 必须为对象");
+  }
+  const opts = options ?? {};
+  const explicit = opts.explicit === true;
+
+  if (input !== undefined && input !== null && typeof input !== "string" && !Array.isArray(input)) {
+    throw new Error("Relay 地址参数必须为字符串或字符串数组");
+  }
+  if (opts.envValue !== undefined && opts.envValue !== null && typeof opts.envValue !== "string") {
+    throw new Error("Relay 环境变量值必须为字符串");
+  }
 
   let rawSource = null;
   if (explicit) {
@@ -254,8 +292,8 @@ export function parseRelayPolicy(input, options = {}) {
       : (typeof input === "string" && input.trim().length > 0);
     if (hasInput) {
       rawSource = input;
-    } else if (typeof options.envValue === "string" && options.envValue.trim().length > 0) {
-      rawSource = options.envValue;
+    } else if (typeof opts.envValue === "string" && opts.envValue.trim().length > 0) {
+      rawSource = opts.envValue;
     } else {
       return DEFAULT_RELAY_POLICY;
     }

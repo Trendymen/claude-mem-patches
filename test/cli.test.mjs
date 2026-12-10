@@ -274,12 +274,19 @@ test("CLI deploy、monitor（含无 --log-file 纯 JSON 隔离与 test-notify）
     assert.ok(realDeployJson.files.every((f) => f.status === "updated"));
     assert.equal(fs.readFileSync(unrelated, "utf8"), "// keep intact\n");
 
-    // 2. monitor status --json
+    // 2. monitor status --json 与人类可读 monitor status（告警需输出真实 key 与中文摘要，绝不出现 undefined）
     const monStatus = runCliSubprocess(["monitor", "status", "--json"], tmpHome);
     assert.equal(monStatus.status, 0);
     const monStatusJson = JSON.parse(monStatus.stdout);
     assert.equal(monStatusJson.workerPatch.targets.length, 1);
     assert.equal(monStatusJson.workerPatch.targets[0].status, "unpatched");
+    assert.ok(monStatusJson.issues.length >= 1);
+
+    const monStatusHuman = runCliSubprocess(["monitor", "status"], tmpHome);
+    assert.equal(monStatusHuman.status, 0);
+    assert.equal(monStatusHuman.stderr, "");
+    assert.ok(monStatusHuman.stdout.includes("worker_unreachable"));
+    assert.equal(monStatusHuman.stdout.includes("undefined"), false);
 
     // 3. monitor run --notify none --no-auto-patch --log-file <tmpLog> --json：stdout 纯 JSON 且 stderr 为空
     const logFile = path.join(dataDir, "logs", "cli-monitor.log");

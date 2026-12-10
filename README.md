@@ -4,11 +4,11 @@
 
 ## 解决什么问题
 
-当 `claude-mem` 使用 `openai-compatible` 协议对接本地 Relay（如 `http://localhost:10100`）时，其 `worker-service.cjs` 请求体默认不带 `prompt_cache_key`，会导致 Relay 侧无法按会话复用 Prompt 缓存。
+当 `claude-mem` 使用 `openai-compatible` 协议对接本地 Relay（如 `http://localhost:10100`）时，其 `worker-service.cjs` 请求体默认不带 `prompt_cache_key`，也不带会话粘性请求头，会导致 Relay 侧无法按会话复用 Prompt 缓存。
 
 本工具以词法定位方式向本地已安装的 `worker-service.cjs` 注入最小增量补丁：
 
-- 仅当请求目标匹配配置的本地 Relay origin（默认 `localhost:10100-10101` 与 `127.0.0.1:10100-10101`）且当前预设未配置 `sessionHeader` 时，注入稳定 `prompt_cache_key`；
+- 仅当请求目标匹配配置的本地 Relay origin（默认 `localhost:10100-10101` 与 `127.0.0.1:10100-10101`）且当前预设未配置 `sessionHeader` 时，注入稳定 `prompt_cache_key` 并附带 `session_id` / `session-id` / `thread-id` 请求头（优先使用 `generationId`，缺失时回退请求标识）；
 - 命中外部上游或其他预设时保持零改动；
 - 若 `claude-mem` 未来升级导致代码结构大变或上游已自带 `prompt_cache_key`，直接跳过并报警，绝不硬改损坏文件。
 

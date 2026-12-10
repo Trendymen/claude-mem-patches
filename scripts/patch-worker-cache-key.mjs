@@ -922,11 +922,23 @@ function verifyFileWithNodeCheck(filePath, execFile = execFileSync) {
   });
 }
 
+function normalizeAbsoluteDir(rawPath, platform = process.platform) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) return rawPath;
+  if (platform === "win32" && /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+[\\/][^\\/]+)/.test(rawPath)) {
+    return rawPath;
+  }
+  if (path.isAbsolute(rawPath)) {
+    return rawPath;
+  }
+  return path.resolve(rawPath);
+}
+
 // 在写入补丁前备份未修改的原版文件，并校验已有备份完整性。
 function ensureBackup(backupDir, origSha256, origContent, platform = process.platform) {
-  fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+  const absBackupDir = normalizeAbsoluteDir(backupDir, platform);
+  fs.mkdirSync(absBackupDir, { recursive: true, mode: 0o700 });
   const backupFileName = `${origSha256.slice(0, 16)}.worker-service.cjs.bak`;
-  const backupPath = path.join(backupDir, backupFileName);
+  const backupPath = path.join(absBackupDir, backupFileName);
   if (fs.existsSync(backupPath)) {
     try {
       const existing = fs.readFileSync(backupPath, "utf8");
@@ -1107,10 +1119,10 @@ function loadVerifiedBackup(backupDir, targetPath, currentSha256, platform = pro
  */
 export async function reconcileWorkerPatches(options = {}) {
   const platform = options.platform ?? process.platform;
-  const homeDir = options.homeDir ?? os.homedir();
-  const dataDir = options.dataDir ?? path.join(homeDir, ".claude-mem");
-  const claudeDir = options.claudeDir ?? path.join(homeDir, ".claude");
-  const backupDir = options.backupDir ?? path.join(dataDir, "backups", "worker-patches");
+  const homeDir = normalizeAbsoluteDir(options.homeDir ?? os.homedir(), platform);
+  const dataDir = normalizeAbsoluteDir(options.dataDir ?? path.join(homeDir, ".claude-mem"), platform);
+  const claudeDir = normalizeAbsoluteDir(options.claudeDir ?? path.join(homeDir, ".claude"), platform);
+  const backupDir = normalizeAbsoluteDir(options.backupDir ?? path.join(dataDir, "backups", "worker-patches"), platform);
   const policy = options.relayPolicy ?? DEFAULT_RELAY_POLICY;
   const dryRun = options.dryRun !== false;
   const ignoreCache = options.ignoreCache === true;
@@ -1547,10 +1559,10 @@ export async function reconcileWorkerPatches(options = {}) {
  */
 export async function restoreWorkerPatches(options = {}) {
   const platform = options.platform ?? process.platform;
-  const homeDir = options.homeDir ?? os.homedir();
-  const dataDir = options.dataDir ?? path.join(homeDir, ".claude-mem");
-  const claudeDir = options.claudeDir ?? path.join(homeDir, ".claude");
-  const backupDir = options.backupDir ?? path.join(dataDir, "backups", "worker-patches");
+  const homeDir = normalizeAbsoluteDir(options.homeDir ?? os.homedir(), platform);
+  const dataDir = normalizeAbsoluteDir(options.dataDir ?? path.join(homeDir, ".claude-mem"), platform);
+  const claudeDir = normalizeAbsoluteDir(options.claudeDir ?? path.join(homeDir, ".claude"), platform);
+  const backupDir = normalizeAbsoluteDir(options.backupDir ?? path.join(dataDir, "backups", "worker-patches"), platform);
   const execFile = options.execFile ?? execFileSync;
   const restartFn = options.restartWorker ?? restartWorkerDaemon;
   const keepAutoPatch = options.keepAutoPatch === true;
@@ -1655,7 +1667,7 @@ export async function restoreWorkerPatches(options = {}) {
         homeDir,
         dataDir,
         activeBunPath: discovered.activeBunPath,
-        oldPid: discovered.runningPid ?? discovered.workerPid ?? null,
+        oldPid: discovered.runningPid ?? (discovered.pidProbeFailed && discovered.pidAlive ? discovered.workerPid : null),
         workerScript,
         execFile,
       });
@@ -1682,6 +1694,14 @@ function parseDirectCliArgs(argv) {
     claudeDir: null,
   };
 
+  const isOptionToken = (token) => typeof token === "string" && token.startsWith("--") && token.length > 2;
+  const readSeparatedValue = (flag, nextIndex) => {
+    if (nextIndex >= argv.length || isOptionToken(argv[nextIndex])) {
+      throw new Error(`${flag} 缺少参数值`);
+    }
+    return argv[nextIndex];
+  };
+
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === "--apply") opts.apply = true;
@@ -1691,15 +1711,13 @@ function parseDirectCliArgs(argv) {
     else if (arg === "--force-restart") opts.forceRestart = true;
     else if (arg === "--keep-auto-patch") opts.keepAutoPatch = true;
     else if (arg === "--relay") {
-      if (i + 1 >= argv.length) throw new Error("--relay 缺少参数值");
       opts.hasRelayFlag = true;
-      opts.relayArgs.push(argv[++i]);
+      opts.relayArgs.push(readSeparatedValue("--relay", ++i));
     } else if (arg.startsWith("--relay=")) {
       opts.hasRelayFlag = true;
       opts.relayArgs.push(arg.slice("--relay=".length));
     } else if (arg === "--data-dir") {
-      if (i + 1 >= argv.length) throw new Error("--data-dir 缺少参数值");
-      const val = argv[++i].trim();
+      const val = readSeparatedValue("--data-dir", ++i).trim();
       if (!val) throw new Error("--data-dir 不能为空");
       opts.dataDir = val;
     } else if (arg.startsWith("--data-dir=")) {
@@ -1707,8 +1725,7 @@ function parseDirectCliArgs(argv) {
       if (!val) throw new Error("--data-dir 不能为空");
       opts.dataDir = val;
     } else if (arg === "--claude-dir") {
-      if (i + 1 >= argv.length) throw new Error("--claude-dir 缺少参数值");
-      const val = argv[++i].trim();
+      const val = readSeparatedValue("--claude-dir", ++i).trim();
       if (!val) throw new Error("--claude-dir 不能为空");
       opts.claudeDir = val;
     } else if (arg.startsWith("--claude-dir=")) {
@@ -1733,8 +1750,8 @@ async function main() {
   const cli = parseDirectCliArgs(process.argv.slice(2));
   const envDataDir = String(process.env.CLAUDE_MEM_DATA_DIR ?? "").trim();
   const envClaudeDir = String(process.env.CLAUDE_CONFIG_DIR ?? "").trim();
-  const dataDir = cli.dataDir || envDataDir || path.join(os.homedir(), ".claude-mem");
-  const claudeDir = cli.claudeDir || envClaudeDir || path.join(os.homedir(), ".claude");
+  const dataDir = normalizeAbsoluteDir(cli.dataDir || envDataDir || path.join(os.homedir(), ".claude-mem"));
+  const claudeDir = normalizeAbsoluteDir(cli.claudeDir || envClaudeDir || path.join(os.homedir(), ".claude"));
 
   if (cli.restore) {
     const result = await restoreWorkerPatches({

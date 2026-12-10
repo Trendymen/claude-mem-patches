@@ -319,7 +319,9 @@ export function resolveBunBinary(options = {}) {
   const delimiter = platform === "win32" ? ";" : ":";
   const binName = platform === "win32" ? "bun.exe" : "bun";
 
-  const envBun = options.envBunPath !== undefined ? options.envBunPath : env.CLAUDE_MEM_BUN_PATH;
+  const envBun = options.envBunPath !== undefined
+    ? options.envBunPath
+    : getEnvCaseInsensitive(env, ["CLAUDE_MEM_BUN_PATH"]);
   const candidates = [options.activeBunPath, envBun];
 
   if (platform === "win32") {
@@ -410,8 +412,9 @@ export function resolveStableNodeBinary(options = {}) {
   }
 
   const candidates = [];
-  if (typeof env.CLAUDE_MEM_NODE_PATH === "string" && env.CLAUDE_MEM_NODE_PATH.trim()) {
-    candidates.push({ path: env.CLAUDE_MEM_NODE_PATH.trim(), source: "env" });
+  const envNodePath = getEnvCaseInsensitive(env, ["CLAUDE_MEM_NODE_PATH"]);
+  if (envNodePath) {
+    candidates.push({ path: envNodePath, source: "env" });
   }
 
   if (platform === "win32") {

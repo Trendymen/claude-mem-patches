@@ -933,16 +933,18 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
     assert.equal(res.nextPatchState.pendingRestart, true);
     assert.equal(res.nextPatchState.pendingRestartOldPid, process.pid);
 
-    // 3. 实测 discoverWorkerTargets(platform: "win32") 在多路大小写路径并存时去重为单目标。
+    // 3. 实测 discoverWorkerTargets(platform: "win32") 在多路大小写路径并存时去重为单目标（兼容大小写敏感与不敏感卷）。
     const cacheDir1721 = path.join(claudeDir, "plugins/cache/thedotmack/claude-mem/17.2.1");
     fs.mkdirSync(path.join(cacheDir1721, "scripts"), { recursive: true });
     const cacheWorker = path.join(cacheDir1721, "scripts", "worker-service.cjs");
     fs.writeFileSync(cacheWorker, buildSampleWorkerBundle(), "utf8");
-    const upperInstallPath = cacheDir1721.toUpperCase();
+    const isCaseInsensitiveFs = fs.existsSync(cacheWorker.toUpperCase());
+    const altInstallPath = isCaseInsensitiveFs ? cacheDir1721.toUpperCase() : cacheDir1721;
+    const altDaemonWorker = isCaseInsensitiveFs ? cacheWorker.toUpperCase() : cacheWorker;
     fs.writeFileSync(
       path.join(claudeDir, "plugins", "installed_plugins.json"),
       JSON.stringify({
-        plugins: { "claude-mem@thedotmack": [{ installPath: upperInstallPath }] },
+        plugins: { "claude-mem@thedotmack": [{ installPath: altInstallPath }] },
       }),
     );
     const winDiscovered = discoverWorkerTargets({
@@ -950,7 +952,7 @@ test("进程探查超时且旧 PID 存活时保留 pendingRestart，并验证 Wi
       homeDir: tmpHome,
       dataDir,
       claudeDir,
-      execFile: () => `"C:\\Users\\demo\\.bun\\bin\\bun.exe" --no-install "${cacheWorker.toUpperCase()}" --daemon`,
+      execFile: () => `"C:\\Users\\demo\\.bun\\bin\\bun.exe" --no-install "${altDaemonWorker}" --daemon`,
     });
     const cacheMatches = winDiscovered.targets.filter(
       (t) => t.realPath.toLowerCase() === resolveCanonicalPath(cacheWorker).toLowerCase(),
@@ -1115,10 +1117,10 @@ test("直调 scripts/patch-worker-cache-key.mjs 支持 --apply/--restore/--relay
       CLAUDE_MEM_DATA_DIR: "",
       CLAUDE_CONFIG_DIR: "",
     };
-    const runRaw = (args) => execFileSync(
+    const runRaw = (args, cwd = tmpHome) => execFileSync(
       process.execPath,
       [PATCH_SCRIPT_PATH, ...args],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv, windowsHide: true },
+      { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv, windowsHide: true },
     );
     const runDirect = (args) => runRaw(["--data-dir", dataDir, "--claude-dir", claudeDir, ...args]);
 
@@ -1152,6 +1154,10 @@ test("直调 scripts/patch-worker-cache-key.mjs 支持 --apply/--restore/--relay
       (err) => err.status === 1 && /--claude-dir/.test(String(err.stderr || "")),
     );
     assert.throws(
+      () => runRaw(["--data-dir", "--apply"]),
+      (err) => err.status === 1 && /缺少参数值/.test(String(err.stderr || "")),
+    );
+    assert.throws(
       () => runDirect(["--apply", "--restore"]),
       (err) => err.status === 1 && /不能同时使用/.test(String(err.stderr || "")),
     );
@@ -1159,6 +1165,34 @@ test("直调 scripts/patch-worker-cache-key.mjs 支持 --apply/--restore/--relay
       () => runDirect(["--restore", "--relay", "http://127.0.0.1:20200"]),
       (err) => err.status === 1 && /不能同时使用/.test(String(err.stderr || "")),
     );
+
+    // 相对路径 --data-dir / --claude-dir 直调必须落盘绝对 backupPath，跨目录切换与还原均成功。
+    const dirA = path.join(tmpHome, "direct-cwd-a");
+    const dirB = path.join(tmpHome, "direct-cwd-b");
+    const relDataAbs = path.join(dirA, "rel-data");
+    const relClaudeAbs = path.join(dirA, "rel-claude");
+    const relMarket = path.join(relClaudeAbs, "plugins/marketplaces/thedotmack/plugin/scripts");
+    fs.mkdirSync(relDataAbs, { recursive: true });
+    fs.mkdirSync(relMarket, { recursive: true });
+    fs.mkdirSync(dirB, { recursive: true });
+    const relWorker = path.join(relMarket, "worker-service.cjs");
+    fs.writeFileSync(relWorker, buildSampleWorkerBundle(), "utf8");
+
+    const relApply = JSON.parse(runRaw(["--apply", "--data-dir", "./rel-data", "--claude-dir", "./rel-claude"], dirA));
+    assert.equal(relApply.patchedCount, 1);
+    const relManifest = JSON.parse(
+      fs.readFileSync(path.join(relDataAbs, "backups", "worker-patches", "manifest.json"), "utf8"),
+    );
+    assert.equal(path.isAbsolute(Object.values(relManifest.entries)[0].backupPath), true);
+
+    const relSwitch = JSON.parse(
+      runRaw(["--apply", "--data-dir", relDataAbs, "--claude-dir", relClaudeAbs, "--relay", "http://127.0.0.1:20200"], dirB),
+    );
+    assert.equal(relSwitch.patchedCount, 1);
+    const relRestore = JSON.parse(
+      runRaw(["--restore", "--data-dir", relDataAbs, "--claude-dir", relClaudeAbs], dirB),
+    );
+    assert.equal(relRestore.restored.length, 1);
 
     // 不兼容目标返回退出码 2。
     fs.writeFileSync(workerFile, "console.log('broken');\n", "utf8");

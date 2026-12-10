@@ -25,6 +25,7 @@ import {
   sendNotification,
 } from "../scripts/lib/platform.mjs";
 import {
+  MAX_SCHEDULE_INTERVAL_SECONDS,
   MIN_SCHEDULE_INTERVAL_SECONDS,
   deployRuntimeScripts,
   getScheduleStatus,
@@ -326,8 +327,6 @@ function resolveNotifyMode(opts, env) {
   return envNotify || "auto";
 }
 
-const MAX_SCHEDULE_INTERVAL_SECONDS = 86400 * 31;
-
 function parseIntervalOption(intervalRaw) {
   if (intervalRaw === null) return MIN_SCHEDULE_INTERVAL_SECONDS;
   if (!/^\d+$/.test(intervalRaw)) {
@@ -445,7 +444,7 @@ function formatMonitorStatusSummary(payload) {
     `当前告警数: ${payload.issues.length} | 计划动作: ${payload.plannedAction.type}`,
   ];
   for (const issue of payload.issues) {
-    lines.push(`  - [${issue.severity}] ${issue.code}: ${issue.message}`);
+    lines.push(`  - [${issue.severity}] ${issue.key}: ${issue.summary}`);
   }
   return `${lines.join("\n")}\n`;
 }
@@ -745,6 +744,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
       const monitorDeps = {
         platform,
+        homeDir,
         dataDir,
         claudeDir,
         statePath,

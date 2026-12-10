@@ -26,6 +26,7 @@ export const DEPLOY_WHITELIST = Object.freeze([
 export const MACOS_LAUNCHD_LABEL = "com.claude-mem.health-monitor";
 export const WINDOWS_TASK_NAME = "ClaudeMemHealthMonitor";
 export const MIN_SCHEDULE_INTERVAL_SECONDS = 60;
+export const MAX_SCHEDULE_INTERVAL_SECONDS = 86400 * 31;
 
 const VALID_WINDOWS_LAUNCHERS = new Set(["vbs", "conhost", "direct"]);
 const TASK_NOT_FOUND_RE = /cannot find|does not exist|not found|找不到|不存在/i;
@@ -146,8 +147,15 @@ function normalizeComparePath(filePath, platform) {
 }
 
 function validateIntervalSeconds(value) {
-  if (typeof value !== "number" || !Number.isInteger(value) || value < MIN_SCHEDULE_INTERVAL_SECONDS) {
-    throw new Error(`定时巡检间隔必须为不少于 ${MIN_SCHEDULE_INTERVAL_SECONDS} 的整数秒，收到: ${value}`);
+  if (
+    typeof value !== "number"
+    || !Number.isSafeInteger(value)
+    || value < MIN_SCHEDULE_INTERVAL_SECONDS
+    || value > MAX_SCHEDULE_INTERVAL_SECONDS
+  ) {
+    throw new Error(
+      `定时巡检间隔必须为 ${MIN_SCHEDULE_INTERVAL_SECONDS} 到 ${MAX_SCHEDULE_INTERVAL_SECONDS} 之间的整数秒，收到: ${value}`,
+    );
   }
   return value;
 }
@@ -232,13 +240,14 @@ function formatIsoDuration(intervalSeconds) {
 
 function parseIsoDurationSeconds(duration) {
   if (typeof duration !== "string") return null;
-  const match = /^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i.exec(duration.trim());
-  if (!match) return null;
-  const hours = Number(match[1] || 0);
-  const mins = Number(match[2] || 0);
-  const secs = Number(match[3] || 0);
-  const total = hours * 3600 + mins * 60 + secs;
-  return total > 0 ? total : null;
+  const match = /^P(?:(\d+)D)?(?:T(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?)?$/i.exec(duration.trim());
+  if (!match || (!match[1] && !match[2] && !match[3] && !match[4])) return null;
+  const days = Number(match[1] || 0);
+  const hours = Number(match[2] || 0);
+  const mins = Number(match[3] || 0);
+  const secs = Number(match[4] || 0);
+  const total = days * 86400 + hours * 3600 + mins * 60 + secs;
+  return Number.isSafeInteger(total) && total > 0 ? total : null;
 }
 
 function formatLocalIsoTimestamp(ms) {

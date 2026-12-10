@@ -698,9 +698,17 @@ export function buildPatchNotifications(patchResult, nowMs, options = {}) {
  */
 export async function runMonitorOnce(deps = {}) {
   const platform = deps.platform ?? process.platform;
+  const homeDir = deps.homeDir;
   const envDataDir = String(process.env.CLAUDE_MEM_DATA_DIR ?? "").trim();
-  const dataDir = deps.dataDir ?? (envDataDir || DEFAULT_DATA_DIR);
-  const claudeDir = deps.claudeDir;
+  const rawDataDir = deps.dataDir ?? (envDataDir || DEFAULT_DATA_DIR);
+  const dataDir = path.isAbsolute(rawDataDir) || (platform === "win32" && /^[A-Za-z]:[\\/]/.test(rawDataDir))
+    ? rawDataDir
+    : path.resolve(rawDataDir);
+  const claudeDir = deps.claudeDir
+    ? (path.isAbsolute(deps.claudeDir) || (platform === "win32" && /^[A-Za-z]:[\\/]/.test(deps.claudeDir))
+      ? deps.claudeDir
+      : path.resolve(deps.claudeDir))
+    : undefined;
   const relayPolicy = deps.relayPolicy;
   const notifyMode = deps.notifyMode ?? (String(process.env.CLAUDE_MEM_NOTIFY ?? "").trim() || "auto");
   if (notifyMode !== "auto" && notifyMode !== "none") {
@@ -749,6 +757,8 @@ export async function runMonitorOnce(deps = {}) {
     const patchNowMs = deps.nowMs ?? Date.now();
     try {
       patchResult = await reconcilePatch({
+        platform,
+        ...(homeDir ? { homeDir } : {}),
         dataDir,
         ...(claudeDir ? { claudeDir } : {}),
         ...(relayPolicy ? { relayPolicy } : {}),
@@ -956,8 +966,9 @@ async function main() {
     throw new Error(`CLAUDE_MEM_NOTIFY 仅支持 auto 或 none，收到: ${envNotify}`);
   }
 
-  const dataDir = cli.dataDir || envDataDir || DEFAULT_DATA_DIR;
-  const claudeDir = cli.claudeDir || envClaudeDir || path.join(os.homedir(), ".claude");
+  const dataDir = path.resolve(cli.dataDir || envDataDir || DEFAULT_DATA_DIR);
+  const claudeDir = path.resolve(cli.claudeDir || envClaudeDir || path.join(os.homedir(), ".claude"));
+  const logFile = cli.logFile ? path.resolve(cli.logFile) : null;
   const notifyMode = cli.notifyMode || envNotify || "auto";
   const statePath = path.join(dataDir, "state", "health-monitor-state.json");
 
@@ -1030,7 +1041,7 @@ async function main() {
     statePath,
     relayPolicy,
     notifyMode,
-    logFile: cli.logFile,
+    logFile,
     enableAutoPatch: cli.noAutoPatch ? false : undefined,
   });
 }

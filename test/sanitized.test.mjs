@@ -32,9 +32,9 @@ const SKIP_DIRS = new Set([".git", "node_modules", ".superpowers", "coverage"]);
 const POSIX_USER_PATH_RE = /(?<![A-Za-z]:)\/Users\/([^\s/"'`\\<>$,;:|()[\]{}，。、；：（）【】《》“”‘’！？]+)/g;
 const WIN_USER_PATH_RE = /[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)([^\s/"'`\\<>$,;:|()[\]{}，。、；：（）【】《》“”‘’！？]+)/gi;
 const SECRET_LITERAL_RE = /\b(?:sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{12,}|ghp_[A-Za-z0-9]{20,}|ocx_data_[A-Za-z0-9_-]{8,})\b/g;
-const BEARER_LITERAL_RE = /\bBearer\s+[A-Za-z0-9._+/=-]{12,}(?=$|[\s"'`,;)\]}])/gi;
+const BEARER_LITERAL_RE = /\bBearer\s+[A-Za-z0-9._+/=-]{12,}(?=$|[\s"'`,;)\]}，。、；：（）【】《》“”‘’！？])/gi;
 const BACKUP_SUFFIX_RE = /\bbefore-restore-\d+/gi;
-const SIBLING_SCRIPT_RE = /\.claude-mem(?:\\{1,2}|\/)scripts(?:\\{1,2}|\/)([^\s/"'`\\<>$,;:|()[\]{}]+\.mjs)(?=$|[\s/"'`\\<>$,;:|()[\]{}，。、；：（）【】《》“”‘’！？])/gi;
+const SIBLING_SCRIPT_RE = /\.claude-mem(?:\\{1,2}|\/)scripts(?:\\{1,2}|\/)([^\s/"'`\\<>$,;:|()[\]{}，。、；：（）【】《》“”‘’！？]+\.mjs)(?=$|[\s/"'`\\<>$,;:|()[\]{}，。、；：（）【】《》“”‘’！？])/gi;
 const INTERNAL_MODEL_RE = /\bgpt-\d+\.\d+-(?!mini(?![a-z0-9-])|nano(?![a-z0-9-])|turbo(?![a-z0-9-])|pro(?![a-z0-9-]))[a-z][a-z0-9-]*/gi;
 
 // 判断用户名片段是否为模板占位符或允许的示例用户名。

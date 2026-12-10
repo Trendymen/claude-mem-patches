@@ -29,6 +29,8 @@ export const MIN_SCHEDULE_INTERVAL_SECONDS = 60;
 
 const VALID_WINDOWS_LAUNCHERS = new Set(["vbs", "conhost", "direct"]);
 const TASK_NOT_FOUND_RE = /cannot find|does not exist|not found|找不到|不存在/i;
+const ACCESS_DENIED_RE = /access is denied|拒绝访问/i;
+const MACOS_SERVICE_NOT_FOUND_RE = /could not find service|no such process|service not found/i;
 const MACOS_BOOTSTRAP_RETRY_RE = /input\/output error|resource temporarily unavailable/i;
 const DEFAULT_SOURCE_SCRIPTS_DIR = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -37,6 +39,10 @@ const DEFAULT_SOURCE_SCRIPTS_DIR = path.resolve(
 
 function sha256Buffer(buf) {
   return crypto.createHash("sha256").update(buf).digest("hex");
+}
+
+function createTempSuffix() {
+  return `${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString("hex")}`;
 }
 
 function defaultRunCommand(cmd, args, opts = {}) {
@@ -60,6 +66,21 @@ function defaultSleepSync(ms) {
   }
 }
 
+function getEnvCaseInsensitive(env, names) {
+  if (!env || typeof env !== "object") return "";
+  const lowerTargets = new Set(names.map((n) => n.toLowerCase()));
+  for (const name of names) {
+    const direct = env[name];
+    if (typeof direct === "string" && direct.trim()) return direct.trim();
+  }
+  for (const [k, v] of Object.entries(env)) {
+    if (lowerTargets.has(k.toLowerCase()) && typeof v === "string" && v.trim()) {
+      return v.trim();
+    }
+  }
+  return "";
+}
+
 function getPathModule(platform) {
   return platform === "win32" ? path.win32 : path.posix;
 }
@@ -67,15 +88,61 @@ function getPathModule(platform) {
 function isStrictAbsolutePath(filePath, platform) {
   if (typeof filePath !== "string" || !filePath.trim()) return false;
   if (platform === "win32") {
-    return /^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)/.test(filePath);
+    return /^(?:[A-Za-z]:[\\/]|\\\\[^\\]+[\\/][^\\/]+)/.test(filePath);
   }
   return path.posix.isAbsolute(filePath);
 }
 
+function isAbsoluteForBuild(filePath, platform) {
+  if (typeof filePath !== "string" || !filePath.trim()) return false;
+  return isStrictAbsolutePath(filePath, platform) || path.isAbsolute(filePath);
+}
+
+function getConsistentPathModule(basePath, platform) {
+  if (isStrictAbsolutePath(basePath, platform)) {
+    return getPathModule(platform);
+  }
+  return path;
+}
+
+function normalizePathValue(filePath, platform) {
+  if (platform === "win32" && isStrictAbsolutePath(filePath, "win32")) {
+    return path.win32.normalize(filePath);
+  }
+  return filePath;
+}
+
+function resolveToAbsolutePath(rawPath, platform, label) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    throw new Error(`${label} 不能为空`);
+  }
+  const trimmed = rawPath.trim();
+  if (isStrictAbsolutePath(trimmed, platform)) {
+    return normalizePathValue(trimmed, platform);
+  }
+  if (path.isAbsolute(trimmed)) {
+    return trimmed;
+  }
+  return path.resolve(trimmed);
+}
+
+function assertAbsolutePathForBuild(rawPath, platform, label) {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    throw new Error(`${label} 不能为空`);
+  }
+  const trimmed = rawPath.trim();
+  if (!isAbsoluteForBuild(trimmed, platform)) {
+    throw new Error(`${label} 必须是有效的绝对路径，收到: ${trimmed}`);
+  }
+  return normalizePathValue(trimmed, platform);
+}
+
 function normalizeComparePath(filePath, platform) {
-  const pathMod = getPathModule(platform);
-  const resolved = pathMod.resolve(filePath).replace(/[\\/]+$/, "");
-  return platform === "win32" ? resolved.toLowerCase() : resolved;
+  const isWinStyle = platform === "win32" || /^[A-Za-z]:[\\/]/.test(filePath);
+  if (isWinStyle) {
+    return path.win32.resolve(filePath).replace(/[\\/]+$/, "").toLowerCase();
+  }
+  return path.posix.resolve(filePath).replace(/\/+$/, "");
 }
 
 function validateIntervalSeconds(value) {
@@ -127,7 +194,7 @@ function buildMonitorExtraArgs({
   homeDir,
   platform,
 }) {
-  const pathMod = getPathModule(platform);
+  const pathMod = getConsistentPathModule(homeDir, platform);
   const args = ["--log-file", logFile];
 
   if (relayPolicy && !relayPolicy.isDefault) {
@@ -336,9 +403,17 @@ function extractMonitorOptionsFromArgs(args) {
   return { logFile, relay, notifyMode, noAutoPatch, dataDir, claudeDir };
 }
 
+function resolveWindowsSystemRoot(options, env = process.env) {
+  if (typeof options?.systemRoot === "string" && options.systemRoot.trim()) {
+    return path.win32.normalize(options.systemRoot.trim());
+  }
+  const fromEnv = getEnvCaseInsensitive(env, ["SystemRoot", "WINDIR"]);
+  return path.win32.normalize(fromEnv || "C:\\Windows");
+}
+
 function resolveDefaultWindowsUserId(env = process.env) {
-  const user = String(env.USERNAME ?? "").trim();
-  const domain = String(env.USERDOMAIN ?? "").trim();
+  const user = getEnvCaseInsensitive(env, ["USERNAME"]);
+  const domain = getEnvCaseInsensitive(env, ["USERDOMAIN"]);
   if (domain && user) return `${domain}\\${user}`;
   if (user) return user;
   try {
@@ -346,6 +421,58 @@ function resolveDefaultWindowsUserId(env = process.env) {
   } catch {
     return "";
   }
+}
+
+function isMacosServiceNotFound(res) {
+  if (!res || res.error) return false;
+  if (res.status === 3 || res.status === 113) return true;
+  const text = `${res.stderr || ""} ${res.stdout || ""}`;
+  return MACOS_SERVICE_NOT_FOUND_RE.test(text);
+}
+
+function runWindowsPowerShell(runCommand, psScript, systemRoot) {
+  const psArgs = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript];
+  const candidates = [
+    path.win32.join(systemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
+    "powershell.exe",
+    "pwsh.exe",
+    "pwsh",
+  ];
+  let lastRes = null;
+  for (const bin of candidates) {
+    lastRes = runCommand(bin, psArgs);
+    if (!(lastRes?.error && lastRes.error.code === "ENOENT")) {
+      return lastRes;
+    }
+  }
+  return lastRes;
+}
+
+function checkWindowsTaskExistsViaPowerShell(runCommand, systemRoot) {
+  const psScript = [
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "$ErrorActionPreference = 'Stop'",
+    `$t = Get-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -TaskPath '\\' -ErrorAction SilentlyContinue`,
+    "if ($null -eq $t) { 'ABSENT' } else { 'EXISTS' }",
+  ].join("\n");
+  const res = runWindowsPowerShell(runCommand, psScript, systemRoot);
+  if (!res || res.error || res.status !== 0) return "unknown";
+  const marker = String(res.stdout ?? "").trim();
+  if (marker === "ABSENT") return "absent";
+  if (marker === "EXISTS") return "exists";
+  return "unknown";
+}
+
+function exportWindowsTaskXmlViaPowerShell(runCommand, systemRoot) {
+  const psScript = [
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "$ErrorActionPreference = 'Stop'",
+    `Export-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -TaskPath '\\'`,
+  ].join("\n");
+  const res = runWindowsPowerShell(runCommand, psScript, systemRoot);
+  if (!res || res.error || res.status !== 0) return null;
+  const xml = String(res.stdout ?? "").trim();
+  return xml.includes("<Task") ? xml : null;
 }
 
 function buildLinuxCronExample({
@@ -364,30 +491,31 @@ function buildLinuxCronExample({
 }
 
 function resolveNodeForSchedule(options, platform, homeDir, env) {
+  let explicitNodePath;
   if (options.nodePath !== undefined && options.nodePath !== null) {
     const raw = String(options.nodePath).trim();
     if (!isStrictAbsolutePath(raw, platform)) {
       throw new Error(`--node-path 必须是有效的绝对路径，收到: ${raw || "(空)"}`);
     }
-    return raw;
+    explicitNodePath = normalizePathValue(raw, platform);
   }
   const resolved = resolveStableNodeBinary({
     platform,
     homeDir,
     env,
+    ...(explicitNodePath !== undefined ? { nodePath: explicitNodePath } : {}),
     execPath: options.execPath,
-    existsSync: options.existsSync,
     statSync: options.statSync,
-    runVersionCheck: options.runVersionCheck,
+    accessSync: options.accessSync,
+    execFile: options.execFile,
   });
-  return resolved.path;
+  return normalizePathValue(resolved.nodePath, platform);
 }
 
 /**
  * 按 5 文件白名单将运行脚本原子镜像到目标目录。
  */
 export function deployRuntimeScripts(options = {}) {
-  const platform = options.platform ?? process.platform;
   const homeDir = options.homeDir ?? os.homedir();
   const sourceScriptsDir = options.sourceScriptsDir ?? DEFAULT_SOURCE_SCRIPTS_DIR;
   const dataDir = options.dataDir ?? path.join(homeDir, ".claude-mem");
@@ -398,8 +526,8 @@ export function deployRuntimeScripts(options = {}) {
     throw new Error("部署目标目录不能为空");
   }
 
-  // 先一次性读取并校验全部白名单源文件，避免中途失败留下半套文件。
-  const stagedSources = DEPLOY_WHITELIST.map((relPath) => {
+  // 先一次性读取并校验全部白名单源文件与目标路径状态，避免半途落盘。
+  const stagedPlan = DEPLOY_WHITELIST.map((relPath) => {
     const srcPath = path.join(sourceScriptsDir, ...relPath.split("/"));
     let stat;
     try {
@@ -411,26 +539,17 @@ export function deployRuntimeScripts(options = {}) {
       throw new Error(`待部署源文件不是普通文件: ${srcPath}`);
     }
     const content = fs.readFileSync(srcPath);
-    return {
-      relPath,
-      srcPath,
-      dstPath: path.join(targetDir, ...relPath.split("/")),
-      content,
-      sha256: sha256Buffer(content),
-    };
-  });
+    const sha256 = sha256Buffer(content);
+    const dstPath = path.join(targetDir, ...relPath.split("/"));
 
-  const files = [];
-  for (const item of stagedSources) {
     let existingSame = false;
     try {
-      const lstat = fs.lstatSync(item.dstPath);
+      const lstat = fs.lstatSync(dstPath);
       if (lstat.isDirectory()) {
-        throw new Error(`部署目标路径是目录而非文件: ${item.dstPath}`);
+        throw new Error(`部署目标路径是目录而非文件: ${dstPath}`);
       }
       if (lstat.isFile()) {
-        const existingSha = sha256Buffer(fs.readFileSync(item.dstPath));
-        existingSame = existingSha === item.sha256;
+        existingSame = sha256Buffer(fs.readFileSync(dstPath)) === sha256;
       }
     } catch (err) {
       if (err && err.code !== "ENOENT") {
@@ -438,7 +557,12 @@ export function deployRuntimeScripts(options = {}) {
       }
     }
 
-    if (existingSame) {
+    return { relPath, srcPath, dstPath, content, sha256, existingSame };
+  });
+
+  const files = [];
+  for (const item of stagedPlan) {
+    if (item.existingSame) {
       files.push({ relPath: item.relPath, status: "unchanged", sha256: item.sha256 });
       continue;
     }
@@ -450,10 +574,10 @@ export function deployRuntimeScripts(options = {}) {
 
     const parentDir = path.dirname(item.dstPath);
     fs.mkdirSync(parentDir, { recursive: true });
-    const tmpPath = `${item.dstPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const tmpPath = `${item.dstPath}.tmp-${createTempSuffix()}`;
     try {
       fs.writeFileSync(tmpPath, item.content);
-      atomicReplaceFile(tmpPath, item.dstPath, { platform });
+      atomicReplaceFile(tmpPath, item.dstPath, { platform: process.platform });
     } catch (err) {
       try {
         fs.rmSync(tmpPath, { force: true });
@@ -476,17 +600,37 @@ export function buildMacosLaunchAgentPlist(config = {}) {
   const intervalSeconds = validateIntervalSeconds(config.intervalSeconds ?? MIN_SCHEDULE_INTERVAL_SECONDS);
   const notifyMode = validateNotifyMode(config.notifyMode);
   const relayPolicy = validateRelayPolicy(config.relayPolicy);
-  const homeDir = config.homeDir ?? os.homedir();
-  const dataDir = config.dataDir ?? path.posix.join(homeDir, ".claude-mem");
-  const claudeDir = config.claudeDir;
+  const homeDir = assertAbsolutePathForBuild(config.homeDir ?? os.homedir(), "darwin", "homeDir");
+  const pathMod = getConsistentPathModule(homeDir, "darwin");
+  const dataDir = assertAbsolutePathForBuild(
+    config.dataDir ?? pathMod.join(homeDir, ".claude-mem"),
+    "darwin",
+    "dataDir",
+  );
+  const claudeDir = config.claudeDir !== undefined && config.claudeDir !== null
+    ? assertAbsolutePathForBuild(config.claudeDir, "darwin", "claudeDir")
+    : undefined;
   const nodePath = String(config.nodePath ?? "").trim();
   if (!isStrictAbsolutePath(nodePath, "darwin")) {
     throw new Error(`nodePath 必须是有效的绝对路径，收到: ${nodePath || "(空)"}`);
   }
 
-  const scriptPath = config.scriptPath ?? path.posix.join(dataDir, "scripts", "health-monitor.mjs");
-  const logFile = config.logFile ?? path.posix.join(dataDir, "logs", "health-monitor.log");
-  const stderrLogFile = config.stderrLogFile ?? path.posix.join(dataDir, "logs", "health-monitor.stderr.log");
+  const dataPathMod = getConsistentPathModule(dataDir, "darwin");
+  const scriptPath = assertAbsolutePathForBuild(
+    config.scriptPath ?? dataPathMod.join(dataDir, "scripts", "health-monitor.mjs"),
+    "darwin",
+    "scriptPath",
+  );
+  const logFile = assertAbsolutePathForBuild(
+    config.logFile ?? dataPathMod.join(dataDir, "logs", "health-monitor.log"),
+    "darwin",
+    "logFile",
+  );
+  const stderrLogFile = assertAbsolutePathForBuild(
+    config.stderrLogFile ?? dataPathMod.join(dataDir, "logs", "health-monitor.stderr.log"),
+    "darwin",
+    "stderrLogFile",
+  );
   if (normalizeComparePath(stderrLogFile, "darwin") === normalizeComparePath(logFile, "darwin")) {
     throw new Error("StandardErrorPath 不能与 --log-file 使用相同路径");
   }
@@ -558,23 +702,44 @@ export function buildWindowsTaskXml(config = {}) {
   const notifyMode = validateNotifyMode(config.notifyMode);
   const relayPolicy = validateRelayPolicy(config.relayPolicy);
   const env = config.env ?? process.env;
-  const homeDir = config.homeDir ?? os.homedir();
-  const dataDir = config.dataDir ?? path.win32.join(homeDir, ".claude-mem");
-  const claudeDir = config.claudeDir;
-  const nodePath = String(config.nodePath ?? "").trim();
-  if (!isStrictAbsolutePath(nodePath, "win32")) {
-    throw new Error(`nodePath 必须是有效的 Windows 绝对路径，收到: ${nodePath || "(空)"}`);
+  const homeDir = assertAbsolutePathForBuild(config.homeDir ?? os.homedir(), "win32", "homeDir");
+  const pathMod = getConsistentPathModule(homeDir, "win32");
+  const dataDir = assertAbsolutePathForBuild(
+    config.dataDir ?? pathMod.join(homeDir, ".claude-mem"),
+    "win32",
+    "dataDir",
+  );
+  const claudeDir = config.claudeDir !== undefined && config.claudeDir !== null
+    ? assertAbsolutePathForBuild(config.claudeDir, "win32", "claudeDir")
+    : undefined;
+  const rawNodePath = String(config.nodePath ?? "").trim();
+  if (!isStrictAbsolutePath(rawNodePath, "win32")) {
+    throw new Error(`nodePath 必须是有效的 Windows 绝对路径，收到: ${rawNodePath || "(空)"}`);
   }
+  const nodePath = path.win32.normalize(rawNodePath);
 
   const userId = String(config.userId ?? resolveDefaultWindowsUserId(env)).trim();
   if (!userId) {
     throw new Error("无法确定 Windows 当前用户名（UserId），请检查环境或显式传入");
   }
 
-  const systemRoot = String(config.systemRoot ?? env.SystemRoot ?? env.WINDIR ?? "C:\\Windows").trim() || "C:\\Windows";
-  const scriptPath = config.scriptPath ?? path.win32.join(dataDir, "scripts", "health-monitor.mjs");
-  const vbsPath = config.vbsPath ?? path.win32.join(dataDir, "scripts", "lib", "run-hidden.vbs");
-  const logFile = config.logFile ?? path.win32.join(dataDir, "logs", "health-monitor.log");
+  const systemRoot = resolveWindowsSystemRoot(config, env);
+  const dataPathMod = getConsistentPathModule(dataDir, "win32");
+  const scriptPath = assertAbsolutePathForBuild(
+    config.scriptPath ?? dataPathMod.join(dataDir, "scripts", "health-monitor.mjs"),
+    "win32",
+    "scriptPath",
+  );
+  const vbsPath = assertAbsolutePathForBuild(
+    config.vbsPath ?? dataPathMod.join(dataDir, "scripts", "lib", "run-hidden.vbs"),
+    "win32",
+    "vbsPath",
+  );
+  const logFile = assertAbsolutePathForBuild(
+    config.logFile ?? dataPathMod.join(dataDir, "logs", "health-monitor.log"),
+    "win32",
+    "logFile",
+  );
 
   const extraArgs = config.extraArgs ?? buildMonitorExtraArgs({
     logFile,
@@ -695,10 +860,17 @@ export function buildWindowsTaskXml(config = {}) {
 export function installSchedule(options = {}) {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
-  const homeDir = options.homeDir ?? os.homedir();
-  const pathMod = getPathModule(platform);
-  const dataDir = options.dataDir ?? pathMod.join(homeDir, ".claude-mem");
-  const claudeDir = options.claudeDir;
+  const homeDir = resolveToAbsolutePath(options.homeDir ?? os.homedir(), platform, "homeDir");
+  const homePathMod = getConsistentPathModule(homeDir, platform);
+  const dataDir = resolveToAbsolutePath(
+    options.dataDir ?? homePathMod.join(homeDir, ".claude-mem"),
+    platform,
+    "dataDir",
+  );
+  const claudeDir = options.claudeDir !== undefined && options.claudeDir !== null
+    ? resolveToAbsolutePath(options.claudeDir, platform, "claudeDir")
+    : undefined;
+  const dataPathMod = getConsistentPathModule(dataDir, platform);
   const intervalSeconds = validateIntervalSeconds(
     options.intervalSeconds ?? options.interval ?? MIN_SCHEDULE_INTERVAL_SECONDS,
   );
@@ -711,8 +883,8 @@ export function installSchedule(options = {}) {
   const runCommand = options.runCommand ?? defaultRunCommand;
   const sleepImpl = options.sleepImpl ?? defaultSleepSync;
 
-  const scriptPath = pathMod.join(dataDir, "scripts", "health-monitor.mjs");
-  const logFile = pathMod.join(dataDir, "logs", "health-monitor.log");
+  const scriptPath = dataPathMod.join(dataDir, "scripts", "health-monitor.mjs");
+  const logFile = dataPathMod.join(dataDir, "logs", "health-monitor.log");
 
   if (platform !== "darwin" && platform !== "win32") {
     const extraArgs = buildMonitorExtraArgs({
@@ -740,22 +912,13 @@ export function installSchedule(options = {}) {
   }
 
   const nodePath = resolveNodeForSchedule(options, platform, homeDir, env);
-  const deploy = noDeploy
-    ? null
-    : deployRuntimeScripts({
-        sourceScriptsDir: options.sourceScriptsDir,
-        dataDir,
-        dryRun,
-        platform,
-      });
-
   const customRelayNotice = relayPolicy.isDefault
     ? null
     : "已将自定义 Relay 策略写入定时任务参数；后续修改 Relay 地址后，需重新运行 schedule install 同步后台策略。";
 
   if (platform === "darwin") {
-    const stderrLogFile = path.posix.join(dataDir, "logs", "health-monitor.stderr.log");
-    const plistPath = path.posix.join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCHD_LABEL}.plist`);
+    const stderrLogFile = dataPathMod.join(dataDir, "logs", "health-monitor.stderr.log");
+    const plistPath = homePathMod.join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCHD_LABEL}.plist`);
     const extraArgs = buildMonitorExtraArgs({
       logFile,
       relayPolicy,
@@ -767,6 +930,7 @@ export function installSchedule(options = {}) {
       platform: "darwin",
     });
     const programArguments = [nodePath, scriptPath, ...extraArgs];
+    // 先构建并校验 plist 配置，确认无误后再部署脚本。
     const plistXml = buildMacosLaunchAgentPlist({
       label: MACOS_LAUNCHD_LABEL,
       homeDir,
@@ -782,6 +946,14 @@ export function installSchedule(options = {}) {
       noAutoPatch,
       extraArgs,
     });
+
+    const deploy = noDeploy
+      ? null
+      : deployRuntimeScripts({
+          sourceScriptsDir: options.sourceScriptsDir,
+          dataDir,
+          dryRun,
+        });
 
     if (dryRun) {
       return {
@@ -805,10 +977,10 @@ export function installSchedule(options = {}) {
 
     fs.mkdirSync(path.dirname(plistPath), { recursive: true });
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    const tmpPlist = `${plistPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    const tmpPlist = `${plistPath}.tmp-${createTempSuffix()}`;
     try {
-      fs.writeFileSync(tmpPlist, plistXml, "utf8");
-      atomicReplaceFile(tmpPlist, plistPath, { platform: "darwin" });
+      fs.writeFileSync(tmpPlist, plistXml, { encoding: "utf8", mode: 0o644 });
+      atomicReplaceFile(tmpPlist, plistPath, { platform: process.platform });
     } catch (err) {
       try {
         fs.rmSync(tmpPlist, { force: true });
@@ -826,10 +998,18 @@ export function installSchedule(options = {}) {
     if (bootoutRes.error) {
       throw new Error(`调用 launchctl bootout 失败: ${bootoutRes.error.message}`);
     }
+    if (bootoutRes.status !== 0 && !isMacosServiceNotFound(bootoutRes)) {
+      const detail = `${bootoutRes.stderr || ""} ${bootoutRes.stdout || ""}`.trim() || `exit ${bootoutRes.status}`;
+      throw new Error(`卸载旧版 macOS LaunchAgent 失败: ${detail}`);
+    }
 
     const enableRes = runCommand("launchctl", ["enable", serviceTarget]);
     if (enableRes.error) {
       throw new Error(`调用 launchctl enable 失败: ${enableRes.error.message}`);
+    }
+    if (enableRes.status !== 0) {
+      const detail = `${enableRes.stderr || ""} ${enableRes.stdout || ""}`.trim() || `exit ${enableRes.status}`;
+      throw new Error(`启用 macOS LaunchAgent 失败: ${detail}`);
     }
 
     let bootstrapAttempts = 0;
@@ -872,8 +1052,8 @@ export function installSchedule(options = {}) {
     };
   }
 
-  // Windows Task Scheduler
-  const systemRoot = String(options.systemRoot ?? env.SystemRoot ?? env.WINDIR ?? "C:\\Windows").trim() || "C:\\Windows";
+  // Windows Task Scheduler：先构建并校验 XML，再部署脚本，避免配置错误留下半落盘文件。
+  const systemRoot = resolveWindowsSystemRoot(options, env);
   const xmlSpec = buildWindowsTaskXml({
     homeDir,
     dataDir,
@@ -891,6 +1071,14 @@ export function installSchedule(options = {}) {
     nowMs: options.nowMs,
     env,
   });
+
+  const deploy = noDeploy
+    ? null
+    : deployRuntimeScripts({
+        sourceScriptsDir: options.sourceScriptsDir,
+        dataDir,
+        dryRun,
+      });
 
   if (dryRun) {
     return {
@@ -914,13 +1102,10 @@ export function installSchedule(options = {}) {
   }
 
   fs.mkdirSync(path.join(dataDir, "logs"), { recursive: true });
-  const tmpXmlPath = path.join(
-    os.tmpdir(),
-    `claude-mem-task-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2)}.xml`,
-  );
+  const tmpXmlPath = path.join(os.tmpdir(), `claude-mem-task-${createTempSuffix()}.xml`);
   const schtasksBin = path.win32.join(systemRoot, "System32", "schtasks.exe");
   try {
-    fs.writeFileSync(tmpXmlPath, xmlSpec.buffer, { mode: 0o600 });
+    fs.writeFileSync(tmpXmlPath, xmlSpec.buffer, { mode: 0o600, flag: "wx" });
     const createRes = runCommand(schtasksBin, [
       "/Create",
       "/TN",
@@ -969,7 +1154,7 @@ export function installSchedule(options = {}) {
 export function uninstallSchedule(options = {}) {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
-  const homeDir = options.homeDir ?? os.homedir();
+  const homeDir = resolveToAbsolutePath(options.homeDir ?? os.homedir(), platform, "homeDir");
   const dryRun = Boolean(options.dryRun);
   const runCommand = options.runCommand ?? defaultRunCommand;
 
@@ -978,7 +1163,8 @@ export function uninstallSchedule(options = {}) {
   }
 
   if (platform === "darwin") {
-    const plistPath = path.posix.join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCHD_LABEL}.plist`);
+    const homePathMod = getConsistentPathModule(homeDir, "darwin");
+    const plistPath = homePathMod.join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCHD_LABEL}.plist`);
     const exists = fs.existsSync(plistPath);
 
     if (dryRun) {
@@ -998,6 +1184,10 @@ export function uninstallSchedule(options = {}) {
     const bootoutRes = runCommand("launchctl", ["bootout", serviceTarget]);
     if (bootoutRes.error) {
       throw new Error(`调用 launchctl bootout 失败: ${bootoutRes.error.message}`);
+    }
+    if (bootoutRes.status !== 0 && !isMacosServiceNotFound(bootoutRes)) {
+      const detail = `${bootoutRes.stderr || ""} ${bootoutRes.stdout || ""}`.trim() || `exit ${bootoutRes.status}`;
+      throw new Error(`停止 macOS LaunchAgent 失败: ${detail}`);
     }
 
     if (exists) {
@@ -1024,7 +1214,7 @@ export function uninstallSchedule(options = {}) {
     };
   }
 
-  const systemRoot = String(options.systemRoot ?? env.SystemRoot ?? env.WINDIR ?? "C:\\Windows").trim() || "C:\\Windows";
+  const systemRoot = resolveWindowsSystemRoot(options, env);
   const schtasksBin = path.win32.join(systemRoot, "System32", "schtasks.exe");
   const delRes = runCommand(schtasksBin, ["/Delete", "/TN", WINDOWS_TASK_NAME, "/F"]);
   if (delRes.error) {
@@ -1050,6 +1240,18 @@ export function uninstallSchedule(options = {}) {
       taskName: WINDOWS_TASK_NAME,
     };
   }
+  if (!ACCESS_DENIED_RE.test(detail)) {
+    const existence = checkWindowsTaskExistsViaPowerShell(runCommand, systemRoot);
+    if (existence === "absent") {
+      return {
+        uninstalled: false,
+        alreadyAbsent: true,
+        dryRun: false,
+        platform: "win32",
+        taskName: WINDOWS_TASK_NAME,
+      };
+    }
+  }
   throw new Error(`卸载 Windows 计划任务失败: ${detail || `exit ${delRes.status}`}`);
 }
 
@@ -1057,7 +1259,7 @@ function parseMacosLaunchctlPrint(stdout) {
   const text = String(stdout ?? "");
   const stateMatch = /^\s*state = ([^\r\n]+)$/m.exec(text);
   const runsMatch = /^\s*runs = (\d+)$/m.exec(text);
-  const exitMatch = /^\s*last exit code = (-?\d+)$/m.exec(text);
+  const exitMatch = /^\s*last exit code = (-?\d+)(?:\s*:.*)?$/m.exec(text);
   return {
     state: stateMatch ? stateMatch[1].trim() : "loaded",
     runs: runsMatch ? Number(runsMatch[1]) : null,
@@ -1116,12 +1318,12 @@ function parseWindowsTaskXmlConfig(xmlText) {
   };
 }
 
-function queryWindowsTaskRuntime(runCommand) {
+function queryWindowsTaskRuntime(runCommand, systemRoot) {
   const psScript = [
     "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
     "$ErrorActionPreference = 'Stop'",
-    `$t = Get-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}'`,
-    `$i = Get-ScheduledTaskInfo -TaskName '${WINDOWS_TASK_NAME}'`,
+    `$t = Get-ScheduledTask -TaskName '${WINDOWS_TASK_NAME}' -TaskPath '\\'`,
+    `$i = Get-ScheduledTaskInfo -TaskName '${WINDOWS_TASK_NAME}' -TaskPath '\\'`,
     "[PSCustomObject]@{",
     "  state = [string]$t.State",
     "  lastRunTime = if ($i.LastRunTime -and $i.LastRunTime.Year -gt 1999) { $i.LastRunTime.ToString('o') } else { $null }",
@@ -1130,13 +1332,9 @@ function queryWindowsTaskRuntime(runCommand) {
     "} | ConvertTo-Json -Compress",
   ].join("\n");
 
-  const psArgs = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", psScript];
-  let res = runCommand("powershell.exe", psArgs);
-  if (res.error && res.error.code === "ENOENT") {
-    res = runCommand("pwsh", psArgs);
-  }
-  if (res.error) {
-    throw new Error(`查询 Windows 计划任务运行态失败: ${res.error.message}`);
+  const res = runWindowsPowerShell(runCommand, psScript, systemRoot);
+  if (!res || res.error) {
+    throw new Error(`查询 Windows 计划任务运行态失败: ${res?.error?.message || "未知错误"}`);
   }
   if (res.status !== 0) {
     const detail = `${res.stderr || ""} ${res.stdout || ""}`.trim() || `exit ${res.status}`;
@@ -1157,20 +1355,52 @@ function queryWindowsTaskRuntime(runCommand) {
   };
 }
 
+function buildAbsentWindowsStatus() {
+  return {
+    supported: true,
+    platform: "win32",
+    taskName: WINDOWS_TASK_NAME,
+    installed: false,
+    loaded: false,
+    state: "not_installed",
+    lastRunTime: null,
+    nextRunTime: null,
+    lastTaskResult: null,
+    command: null,
+    arguments: null,
+    intervalSeconds: null,
+    launcher: null,
+    nodePath: null,
+    scriptPath: null,
+    logFile: null,
+    relay: null,
+    notifyMode: "auto",
+    noAutoPatch: false,
+    dataDir: null,
+    claudeDir: null,
+    args: [],
+  };
+}
+
 /**
  * 查询操作系统定时巡检任务的安装配置与运行状态。
  */
 export function getScheduleStatus(options = {}) {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
-  const homeDir = options.homeDir ?? os.homedir();
-  const pathMod = getPathModule(platform);
-  const dataDir = options.dataDir ?? pathMod.join(homeDir, ".claude-mem");
+  const homeDir = resolveToAbsolutePath(options.homeDir ?? os.homedir(), platform, "homeDir");
+  const homePathMod = getConsistentPathModule(homeDir, platform);
+  const dataDir = resolveToAbsolutePath(
+    options.dataDir ?? homePathMod.join(homeDir, ".claude-mem"),
+    platform,
+    "dataDir",
+  );
   const runCommand = options.runCommand ?? defaultRunCommand;
 
   if (platform !== "darwin" && platform !== "win32") {
-    const scriptPath = path.posix.join(dataDir, "scripts", "health-monitor.mjs");
-    const logFile = path.posix.join(dataDir, "logs", "health-monitor.log");
+    const dataPathMod = getConsistentPathModule(dataDir, platform);
+    const scriptPath = dataPathMod.join(dataDir, "scripts", "health-monitor.mjs");
+    const logFile = dataPathMod.join(dataDir, "logs", "health-monitor.log");
     const cronExample = buildLinuxCronExample({
       nodePath: options.nodePath || "node",
       scriptPath,
@@ -1186,7 +1416,7 @@ export function getScheduleStatus(options = {}) {
   }
 
   if (platform === "darwin") {
-    const plistPath = path.posix.join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCHD_LABEL}.plist`);
+    const plistPath = homePathMod.join(homeDir, "Library", "LaunchAgents", `${MACOS_LAUNCHD_LABEL}.plist`);
     const installed = fs.existsSync(plistPath);
     let intervalSeconds = null;
     let nodePath = null;
@@ -1238,6 +1468,9 @@ export function getScheduleStatus(options = {}) {
       state = runtime.state;
       runs = runtime.runs;
       lastExitCode = runtime.lastExitCode;
+    } else if (!isMacosServiceNotFound(printRes)) {
+      const detail = `${printRes.stderr || ""} ${printRes.stdout || ""}`.trim() || `exit ${printRes.status}`;
+      throw new Error(`查询 macOS LaunchAgent 运行态失败: ${detail}`);
     }
 
     return {
@@ -1260,7 +1493,7 @@ export function getScheduleStatus(options = {}) {
   }
 
   // Windows Task Scheduler
-  const systemRoot = String(options.systemRoot ?? env.SystemRoot ?? env.WINDIR ?? "C:\\Windows").trim() || "C:\\Windows";
+  const systemRoot = resolveWindowsSystemRoot(options, env);
   const schtasksBin = path.win32.join(systemRoot, "System32", "schtasks.exe");
   const queryRes = runCommand(schtasksBin, ["/Query", "/TN", WINDOWS_TASK_NAME, "/XML"]);
   if (queryRes.error) {
@@ -1269,30 +1502,27 @@ export function getScheduleStatus(options = {}) {
   if (queryRes.status !== 0) {
     const detail = `${queryRes.stderr || ""} ${queryRes.stdout || ""}`.trim();
     if (TASK_NOT_FOUND_RE.test(detail)) {
-      return {
-        supported: true,
-        platform: "win32",
-        taskName: WINDOWS_TASK_NAME,
-        installed: false,
-        loaded: false,
-        state: "not_installed",
-        lastRunTime: null,
-        nextRunTime: null,
-        lastTaskResult: null,
-        intervalSeconds: null,
-        launcher: null,
-        nodePath: null,
-        scriptPath: null,
-        logFile: null,
-        relay: null,
-        args: [],
-      };
+      return buildAbsentWindowsStatus();
+    }
+    if (!ACCESS_DENIED_RE.test(detail)) {
+      const existence = checkWindowsTaskExistsViaPowerShell(runCommand, systemRoot);
+      if (existence === "absent") {
+        return buildAbsentWindowsStatus();
+      }
     }
     throw new Error(`查询 Windows 计划任务失败: ${detail || `exit ${queryRes.status}`}`);
   }
 
-  const xmlConfig = parseWindowsTaskXmlConfig(queryRes.stdout);
-  const runtime = queryWindowsTaskRuntime(runCommand);
+  let xmlText = String(queryRes.stdout ?? "");
+  if (xmlText.includes("\uFFFD")) {
+    const cleanXml = exportWindowsTaskXmlViaPowerShell(runCommand, systemRoot);
+    if (cleanXml) {
+      xmlText = cleanXml;
+    }
+  }
+
+  const xmlConfig = parseWindowsTaskXmlConfig(xmlText);
+  const runtime = queryWindowsTaskRuntime(runCommand, systemRoot);
   return {
     supported: true,
     platform: "win32",

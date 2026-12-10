@@ -1,5 +1,6 @@
 /**
- * 提供 macOS 与 Windows 的跨平台进程、路径、原子文件替换、通知与日志轮转能力。
+ * 提供 macOS 与 Windows 跨平台基础能力。
+ * 涵盖进程探查、路径归一、原子文件替换、通知发送与日志轮转。
  */
 import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -23,6 +24,18 @@ function syncSleepMs(ms) {
 // 按目标平台返回对应路径工具模块。
 function getPathModule(platform) {
   return platform === "win32" ? path.win32 : path.posix;
+}
+
+// 在 Windows 上按大小写不敏感读取环境变量。
+function getEnvCaseInsensitive(env, names) {
+  if (!env || typeof env !== "object") return "";
+  const wanted = new Set(names.map((n) => n.toLowerCase()));
+  for (const [key, value] of Object.entries(env)) {
+    if (wanted.has(key.toLowerCase()) && typeof value === "string" && value.trim()) {
+      return value.trim();
+    }
+  }
+  return "";
 }
 
 /**
@@ -92,7 +105,7 @@ export function isMainModule(importMetaUrl, argv1 = process.argv[1], platform = 
  * @returns {boolean}
  */
 export function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
     return true;
@@ -109,7 +122,7 @@ export function isPidAlive(pid) {
  * @returns {{ ok: boolean, commandLine: string | null, probeFailed: boolean, error: string | null }}
  */
 export function getProcessCommandLine(pid, options = {}) {
-  if (!Number.isInteger(pid) || pid <= 0) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
     return { ok: false, commandLine: null, probeFailed: true, error: "PID 必须为正整数" };
   }
 
@@ -120,7 +133,8 @@ export function getProcessCommandLine(pid, options = {}) {
     const timeout = options.timeoutMs ?? 12_000;
     const psScript = [
       "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false);",
-      `$p = Get-CimInstance Win32_Process -Filter "ProcessId=${pid}";`,
+      "$ErrorActionPreference = 'Stop';",
+      `$p = Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}' -ErrorAction Stop;`,
       "if ($p -and $p.CommandLine) { [Console]::Out.Write($p.CommandLine) }",
     ].join(" ");
     const args = ["-NoProfile", "-NonInteractive", "-Command", psScript];
@@ -180,7 +194,7 @@ export function getProcessCommandLine(pid, options = {}) {
 
 /**
  * 从守护进程命令行提取 bun 绝对路径与 worker-service.cjs 路径。
- * 兼容 POSIX、Windows 引号/空格/正斜杠/UNC 路径，拒绝相对 bun 名称。
+ * 兼容 POSIX 与 Windows 的引号、空格、正斜杠、UNC 路径及前置位置参数。
  * @param {string} commandLine 进程命令行文本。
  * @returns {{ bunPath: string | null, workerPath: string | null }}
  */
@@ -199,10 +213,20 @@ export function parseDaemonCommandLine(commandLine) {
       afterFirst = quotedFirst[2];
     }
   } else {
-    const plainFirst = /^(\S+)(.*)$/.exec(trimmed);
-    if (plainFirst) {
-      firstToken = plainFirst[1];
-      afterFirst = plainFirst[2];
+    // 优先识别未加引号但含空格的绝对 bun/bun.exe 路径，避免被首个空格截断。
+    const spacedAbsBun = /^((?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/])[^"\r\n]*?[\\/]bun(?:\.exe)?)(?=\s|$)(.*)$/i.exec(trimmed);
+    if (
+      spacedAbsBun
+      && !/\s(?:--|-\w|\/|[A-Za-z]:[\\/]|\\\\)/.test(spacedAbsBun[1])
+    ) {
+      firstToken = spacedAbsBun[1];
+      afterFirst = spacedAbsBun[2];
+    } else {
+      const plainFirst = /^(\S+)(.*)$/.exec(trimmed);
+      if (plainFirst) {
+        firstToken = plainFirst[1];
+        afterFirst = plainFirst[2];
+      }
     }
   }
 
@@ -220,17 +244,21 @@ export function parseDaemonCommandLine(commandLine) {
   }
 
   if (!workerPath) {
-    const simpleWorker = /(?:^|\s)((?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/])\S*?[\\/]worker-service\.cjs)(?=\s|$)/i.exec(afterFirst);
-    if (simpleWorker) {
-      workerPath = simpleWorker[1];
-    }
-  }
-
-  if (!workerPath) {
-    const rest = afterFirst.replace(/^\s*(?:--?\S+\s+)*/, "").trimStart();
-    const spacedWorker = /^((?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/])[^\r\n]*?[\\/]worker-service\.cjs)(?=\s|$)/i.exec(rest);
-    if (spacedWorker) {
-      workerPath = spacedWorker[1];
+    const endMatch = /[\\/]worker-service\.cjs(?=\s|$)/i.exec(afterFirst);
+    if (endMatch) {
+      const candidateEnd = endMatch.index + endMatch[0].length;
+      const prefix = afterFirst.slice(0, candidateEnd);
+      const absStartRe = /(?:^|\s)((?:\/|[A-Za-z]:[\\/]|\\\\[^\\/]+[\\/]))/g;
+      let rightmostStart = -1;
+      for (const m of prefix.matchAll(absStartRe)) {
+        rightmostStart = m.index + (m[0].length - m[1].length);
+      }
+      if (rightmostStart !== -1) {
+        const candidate = prefix.slice(rightmostStart);
+        if (!candidate.includes('"') && !/\s--?[A-Za-z]/.test(candidate)) {
+          workerPath = candidate;
+        }
+      }
     }
   }
 
@@ -250,15 +278,25 @@ function readMergedPathEnv(env, platform) {
   return parts.join(";");
 }
 
+// 去除 Windows PATH 目录分片外层可能存在的成对双引号。
+function stripOuterQuotes(value) {
+  const trimmed = value.trim();
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 // 校验候选路径是否为绝对路径且指向可访问的普通文件。
 function isUsableBinaryFile(candidate, { platform, pathMod, statSync, accessSync }) {
-  if (typeof candidate !== "string" || !candidate.trim()) return false;
-  if (!pathMod.isAbsolute(candidate)) return false;
+  if (typeof candidate !== "string") return false;
+  const trimmed = candidate.trim();
+  if (!trimmed || !pathMod.isAbsolute(trimmed)) return false;
   try {
-    const stat = statSync(candidate);
+    const stat = statSync(trimmed);
     if (!stat.isFile()) return false;
     const mode = platform === "win32" ? fs.constants.R_OK : fs.constants.X_OK;
-    accessSync(candidate, mode);
+    accessSync(trimmed, mode);
     return true;
   } catch {
     return false;
@@ -286,8 +324,9 @@ export function resolveBunBinary(options = {}) {
 
   if (platform === "win32") {
     candidates.push(pathMod.join(homeDir, ".bun", "bin", "bun.exe"));
-    if (env.LOCALAPPDATA) {
-      candidates.push(pathMod.join(env.LOCALAPPDATA, "bun", "bin", "bun.exe"));
+    const localAppData = getEnvCaseInsensitive(env, ["LOCALAPPDATA"]);
+    if (localAppData) {
+      candidates.push(pathMod.join(localAppData, "bun", "bin", "bun.exe"));
     }
     candidates.push(pathMod.join(homeDir, "scoop", "shims", "bun.exe"));
     candidates.push("C:\\ProgramData\\chocolatey\\bin\\bun.exe");
@@ -302,14 +341,16 @@ export function resolveBunBinary(options = {}) {
   const rawPathEnv = options.envPath !== undefined ? options.envPath : readMergedPathEnv(env, platform);
   if (typeof rawPathEnv === "string" && rawPathEnv) {
     for (const dir of rawPathEnv.split(delimiter)) {
-      const trimmed = dir.trim();
-      if (trimmed) candidates.push(pathMod.join(trimmed, binName));
+      const cleanDir = platform === "win32" ? stripOuterQuotes(dir) : dir.trim();
+      if (cleanDir) candidates.push(pathMod.join(cleanDir, binName));
     }
   }
 
   const seen = new Set();
-  for (const candidate of candidates) {
-    if (typeof candidate !== "string" || !candidate.trim()) continue;
+  for (const rawCandidate of candidates) {
+    if (typeof rawCandidate !== "string") continue;
+    const candidate = rawCandidate.trim();
+    if (!candidate) continue;
     const key = normalizePathKey(candidate, platform);
     if (seen.has(key)) continue;
     seen.add(key);
@@ -339,9 +380,9 @@ function probeNodeMajorVersion(nodePath, execFile) {
 
 /**
  * 探测主版本大于等于 20 的稳定 Node 绝对路径。
- * 优先使用跨升级稳定的 shim 或系统安装路径，最后兜底当前进程路径。
+ * 优先使用跨升级稳定的 shim 或系统安装路径，最后兜底校验当前进程路径。
  * @param {object} [options] 平台、显式路径与命令执行器覆盖项。
- * @returns {{ nodePath: string, version: string | null, source: string }}
+ * @returns {{ nodePath: string, version: string, source: string }}
  */
 export function resolveStableNodeBinary(options = {}) {
   const platform = options.platform ?? process.platform;
@@ -353,8 +394,11 @@ export function resolveStableNodeBinary(options = {}) {
   const accessSync = options.accessSync ?? fs.accessSync;
   const fallbackExecPath = options.execPath ?? process.execPath;
 
-  if (options.nodePath) {
-    const explicitPath = String(options.nodePath).trim();
+  if (options.nodePath !== undefined && options.nodePath !== null) {
+    const explicitPath = typeof options.nodePath === "string" ? options.nodePath.trim() : "";
+    if (!explicitPath) {
+      throw new Error("指定的 --node-path 不能为空");
+    }
     if (!isUsableBinaryFile(explicitPath, { platform, pathMod, statSync, accessSync })) {
       throw new Error(`指定的 Node 路径不存在或不可执行: ${explicitPath}`);
     }
@@ -366,18 +410,20 @@ export function resolveStableNodeBinary(options = {}) {
   }
 
   const candidates = [];
-  if (env.CLAUDE_MEM_NODE_PATH) {
-    candidates.push({ path: env.CLAUDE_MEM_NODE_PATH, source: "env" });
+  if (typeof env.CLAUDE_MEM_NODE_PATH === "string" && env.CLAUDE_MEM_NODE_PATH.trim()) {
+    candidates.push({ path: env.CLAUDE_MEM_NODE_PATH.trim(), source: "env" });
   }
 
   if (platform === "win32") {
-    if (env.LOCALAPPDATA) {
-      candidates.push({ path: pathMod.join(env.LOCALAPPDATA, "Volta", "bin", "node.exe"), source: "volta" });
+    const localAppData = getEnvCaseInsensitive(env, ["LOCALAPPDATA"]);
+    if (localAppData) {
+      candidates.push({ path: pathMod.join(localAppData, "Volta", "bin", "node.exe"), source: "volta" });
     }
     candidates.push({ path: "C:\\Program Files\\nodejs\\node.exe", source: "system" });
     candidates.push({ path: pathMod.join(homeDir, "scoop", "shims", "node.exe"), source: "scoop" });
-    if (env.NVM_SYMLINK) {
-      candidates.push({ path: pathMod.join(env.NVM_SYMLINK, "node.exe"), source: "nvm" });
+    const nvmSymlink = getEnvCaseInsensitive(env, ["NVM_SYMLINK"]);
+    if (nvmSymlink) {
+      candidates.push({ path: pathMod.join(nvmSymlink, "node.exe"), source: "nvm" });
     }
   } else {
     candidates.push(
@@ -391,28 +437,39 @@ export function resolveStableNodeBinary(options = {}) {
 
   const seen = new Set();
   for (const item of candidates) {
-    if (typeof item.path !== "string" || !item.path.trim()) continue;
-    const key = normalizePathKey(item.path, platform);
+    if (typeof item.path !== "string") continue;
+    const candidate = item.path.trim();
+    if (!candidate) continue;
+    const key = normalizePathKey(candidate, platform);
     if (seen.has(key)) continue;
     seen.add(key);
-    if (!isUsableBinaryFile(item.path, { platform, pathMod, statSync, accessSync })) continue;
-    const probe = probeNodeMajorVersion(item.path, execFile);
+    if (!isUsableBinaryFile(candidate, { platform, pathMod, statSync, accessSync })) continue;
+    const probe = probeNodeMajorVersion(candidate, execFile);
     if (probe.ok) {
-      return { nodePath: item.path, version: probe.version, source: item.source };
+      return { nodePath: candidate, version: probe.version, source: item.source };
     }
   }
 
-  const fallbackProbe = probeNodeMajorVersion(fallbackExecPath, execFile);
+  const fallbackPath = typeof fallbackExecPath === "string" ? fallbackExecPath.trim() : "";
+  if (!isUsableBinaryFile(fallbackPath, { platform, pathMod, statSync, accessSync })) {
+    throw new Error(`未找到可用的 Node >= 20 可执行文件（兜底路径不可用: ${fallbackPath || "空"}）`);
+  }
+  const fallbackProbe = probeNodeMajorVersion(fallbackPath, execFile);
+  if (!fallbackProbe.ok) {
+    throw new Error(
+      `未找到满足 >= 20 要求的 Node（当前兜底版本: ${fallbackProbe.version || "未知"}，路径: ${fallbackPath}）`,
+    );
+  }
   return {
-    nodePath: fallbackExecPath,
-    version: fallbackProbe.version ?? process.version,
+    nodePath: fallbackPath,
+    version: fallbackProbe.version,
     source: "current",
   };
 }
 
 /**
  * 构造跨平台子进程环境变量并去重合并 PATH。
- * Windows 下清理 Path/PATH 大小写重复键，并同步写入 HOME 与 USERPROFILE。
+ * Windows 下清理大小写重复键，并同步写入 HOME 与 USERPROFILE。
  * @param {object} [options] 平台、主目录、基础环境与前置目录列表。
  * @returns {NodeJS.ProcessEnv}
  */
@@ -426,8 +483,12 @@ export function buildSubprocessEnv(options = {}) {
   const result = {};
   const rawExistingPaths = [];
   for (const [key, value] of Object.entries(baseEnv)) {
-    if (platform === "win32" && key.toLowerCase() === "path") {
+    const lowerKey = key.toLowerCase();
+    if (platform === "win32" && lowerKey === "path") {
       if (typeof value === "string" && value) rawExistingPaths.push(value);
+      continue;
+    }
+    if (platform === "win32" && (lowerKey === "home" || lowerKey === "userprofile")) {
       continue;
     }
     if (platform !== "win32" && key === "PATH") {
@@ -441,20 +502,21 @@ export function buildSubprocessEnv(options = {}) {
     ...extraPaths,
     ...rawExistingPaths.flatMap((entry) => entry.split(delimiter)),
   ];
-  if (allSegments.length === 0 && platform !== "win32") {
-    allSegments.push("/usr/bin", "/bin", "/usr/sbin", "/sbin");
-  }
 
   const deduped = [];
   const seen = new Set();
   for (const segment of allSegments) {
     if (typeof segment !== "string") continue;
-    const trimmed = segment.trim();
+    const trimmed = platform === "win32" ? stripOuterQuotes(segment) : segment.trim();
     if (!trimmed) continue;
     const key = platform === "win32" ? trimmed.toLowerCase() : trimmed;
     if (seen.has(key)) continue;
     seen.add(key);
     deduped.push(trimmed);
+  }
+
+  if (deduped.length === 0 && platform !== "win32") {
+    deduped.push("/usr/bin", "/bin", "/usr/sbin", "/sbin");
   }
 
   result.HOME = homeDir;
@@ -539,7 +601,7 @@ export function writeJsonAtomic(filePath, data, options = {}) {
 
 /**
  * 在日志文件达到大小阈值时执行轮转，保留指定份数历史文件。
- * 轮转异常时降级返回错误字段，不中断主巡检流程。
+ * 先暂存活跃日志再挪移历史备份，避免锁冲突时误删已有备份。
  * @param {string} logPath 日志文件路径。
  * @param {object} [options] 阈值、保留份数与替换选项。
  * @returns {{ rotated: boolean, error?: string }}
@@ -547,6 +609,13 @@ export function writeJsonAtomic(filePath, data, options = {}) {
 export function rotateLogIfNeeded(logPath, options = {}) {
   const maxBytes = options.maxBytes ?? DEFAULT_LOG_MAX_BYTES;
   const keepFiles = options.keepFiles ?? DEFAULT_LOG_KEEP_FILES;
+
+  if (!Number.isFinite(maxBytes) || maxBytes <= 0) {
+    return { rotated: false, error: "日志轮转阈值 maxBytes 必须为正数" };
+  }
+  if (!Number.isSafeInteger(keepFiles) || keepFiles < 1) {
+    return { rotated: false, error: "日志保留份数 keepFiles 必须为正整数" };
+  }
 
   let stat;
   try {
@@ -561,11 +630,16 @@ export function rotateLogIfNeeded(logPath, options = {}) {
   }
 
   const replaceOpts = { ...options, cleanupTmpOnError: false };
+  const stagedPath = `${logPath}.rotating.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+
+  // 先将当前活跃日志移至暂存名；若原文件被锁立即退出，不触碰任何历史备份。
   try {
-    const oldest = `${logPath}.${keepFiles}`;
-    if (fs.existsSync(oldest)) {
-      fs.rmSync(oldest, { force: true });
-    }
+    atomicReplaceFile(logPath, stagedPath, replaceOpts);
+  } catch (err) {
+    return { rotated: false, error: err instanceof Error ? err.message : String(err) };
+  }
+
+  try {
     for (let i = keepFiles - 1; i >= 1; i -= 1) {
       const src = `${logPath}.${i}`;
       const dst = `${logPath}.${i + 1}`;
@@ -573,19 +647,28 @@ export function rotateLogIfNeeded(logPath, options = {}) {
         atomicReplaceFile(src, dst, replaceOpts);
       }
     }
-    atomicReplaceFile(logPath, `${logPath}.1`, replaceOpts);
+    atomicReplaceFile(stagedPath, `${logPath}.1`, replaceOpts);
     return { rotated: true };
   } catch (err) {
+    // 轮转中途失败时尽力把暂存日志恢复原名，避免丢失日志内容。
+    if (fs.existsSync(stagedPath) && !fs.existsSync(logPath)) {
+      try {
+        fs.renameSync(stagedPath, logPath);
+      } catch {
+        // 忽略恢复失败，保留原始轮转错误。
+      }
+    }
     return { rotated: false, error: err instanceof Error ? err.message : String(err) };
   }
 }
 
 /**
  * 构造安全的 macOS osascript 参数数组，避免脚本注入。
- * @param {{ title?: string, subtitle?: string, body?: string, sound?: string }} payload 通知内容。
+ * @param {{ title?: string, subtitle?: string, body?: string, sound?: string }} [payload] 通知内容。
  * @returns {string[]}
  */
-export function buildOsascriptArgs({ title, subtitle, body, sound = "Basso" }) {
+export function buildOsascriptArgs(payload = {}) {
+  const { title, subtitle, body, sound = "Basso" } = payload ?? {};
   const script = [
     "on run argv",
     "set nTitle to item 1 of argv",
@@ -628,7 +711,9 @@ export function escapeXml(text) {
  */
 export function buildWindowsToastScript() {
   return [
+    "$ErrorActionPreference = 'Stop'",
     "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
+    "[Windows.UI.Notifications.ToastNotification, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null",
     "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null",
     "$title = $env:CMEM_TOAST_TITLE",
     "$subtitle = $env:CMEM_TOAST_SUBTITLE",
@@ -647,11 +732,11 @@ export function buildWindowsToastScript() {
 
 /**
  * 按当前操作系统发送桌面通知，并落实禁用、降级与抛错契约。
- * @param {{ title?: string, subtitle?: string, body?: string, sound?: string }} payload 通知正文。
+ * @param {{ title?: string, subtitle?: string, body?: string, sound?: string }} [payload] 通知正文。
  * @param {object} [options] 通知模式、严格标志、平台与执行器覆盖项。
  * @returns {{ delivered: boolean, skipped: boolean, degraded: boolean, reason?: string }}
  */
-export function sendNotification(payload, options = {}) {
+export function sendNotification(payload = {}, options = {}) {
   const notifyMode = options.notifyMode ?? "auto";
   if (notifyMode === "none") {
     return { delivered: false, skipped: true, degraded: false, reason: "disabled" };
@@ -663,7 +748,7 @@ export function sendNotification(payload, options = {}) {
   const execFile = options.execFile ?? execFileSync;
 
   if (platform === "darwin") {
-    execFile("/usr/bin/osascript", buildOsascriptArgs(payload), {
+    execFile("/usr/bin/osascript", buildOsascriptArgs(payload ?? {}), {
       stdio: "pipe",
       timeout: 5000,
     });
@@ -672,15 +757,15 @@ export function sendNotification(payload, options = {}) {
 
   if (platform === "win32") {
     const isCi = env.CI === "true" || env.GITHUB_ACTIONS === "true";
-    const isServiceSession = String(env.SESSIONNAME ?? "").toLowerCase() === "services";
-    if (isCi || isServiceSession) {
+    const sessionName = getEnvCaseInsensitive(env, ["SESSIONNAME"]).toLowerCase();
+    if (isCi || sessionName === "services") {
       if (strict) {
         throw new Error("当前 Windows 处于无桌面或 CI 非交互会话，无法发送桌面通知");
       }
       return { delivered: false, skipped: false, degraded: true, reason: "non_interactive_session" };
     }
 
-    const sysRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+    const sysRoot = getEnvCaseInsensitive(env, ["SystemRoot", "WINDIR"]) || "C:\\Windows";
     const ps51Path = `${sysRoot}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
     const encodedScript = Buffer.from(buildWindowsToastScript(), "utf16le").toString("base64");
     const toastEnv = {
@@ -723,7 +808,8 @@ export function sendNotification(payload, options = {}) {
   const mergedBody = subtitle ? `${subtitle}\n${body}` : body;
 
   try {
-    execFile("notify-send", [title, mergedBody], {
+    execFile("notify-send", ["--", title, mergedBody], {
+      env,
       stdio: "pipe",
       timeout: 5000,
     });

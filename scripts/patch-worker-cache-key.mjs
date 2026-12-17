@@ -26,7 +26,7 @@ import { DEFAULT_RELAY_POLICY, parseRelayPolicy } from "./lib/relay-policy.mjs";
 export { parseDaemonCommandLine, resolveBunBinary };
 
 export const PATCH_VERSION = "v3";
-export const PATCH_ENGINE_REV = 4;
+export const PATCH_ENGINE_REV = 5;
 export const PATCH_MARKER = `/*cmem-relay-cache-key-${PATCH_VERSION}*/`;
 const PATCH_MARKER_PREFIX = "/*cmem-relay-cache-key-";
 const CURRENT_PATCH_VERSION_NUM = Number.parseInt(PATCH_VERSION.slice(1), 10);
@@ -325,6 +325,71 @@ function escapeRegex(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+// 在类体范围内定位唯一的 async 方法定义及其参数与方法体边界。
+function locateAsyncMethodBody(code, classRange, methodName) {
+  const classBody = code.slice(classRange.start, classRange.end + 1);
+  const re = new RegExp(`\\basync\\s+${escapeRegex(methodName)}\\s*\\(`, "g");
+  const matches = [...classBody.matchAll(re)];
+  if (matches.length !== 1) {
+    return { ok: false, reason: `async ${methodName} 定义命中 ${matches.length} 次（预期 1 次）` };
+  }
+
+  const openParenAbs = classRange.start + matches[0].index + matches[0][0].length - 1;
+  const closeParenAbs = findMatchingDelimiter(code, openParenAbs, "(", ")");
+  if (closeParenAbs === -1) {
+    return { ok: false, reason: `无法定位 ${methodName} 参数结尾` };
+  }
+
+  let openBraceAbs = closeParenAbs + 1;
+  while (openBraceAbs < classRange.end && /\s/.test(code[openBraceAbs])) openBraceAbs += 1;
+  if (code[openBraceAbs] !== "{") {
+    return { ok: false, reason: `${methodName} 方法体起始异常` };
+  }
+  const closeBraceAbs = findMatchingDelimiter(code, openBraceAbs, "{", "}");
+  if (closeBraceAbs === -1) {
+    return { ok: false, reason: `无法定位 ${methodName} 方法体结尾` };
+  }
+
+  return {
+    ok: true,
+    openParenAbs,
+    closeParenAbs,
+    openBraceAbs,
+    closeBraceAbs,
+    body: code.slice(openBraceAbs, closeBraceAbs + 1),
+  };
+}
+
+// 检查方法体内至少一次 this.requestChatCompletion(...) 调用把指定变量作为独立实参传入。
+function hasRequestChatCompletionArg(code, methodLoc, argName) {
+  const calls = [...methodLoc.body.matchAll(/\bthis\.requestChatCompletion\s*\(/g)];
+  for (const call of calls) {
+    const openAbs = methodLoc.openBraceAbs + call.index + call[0].length - 1;
+    const closeAbs = findMatchingDelimiter(code, openAbs, "(", ")");
+    if (closeAbs === -1) continue;
+    const args = splitTopLevelArguments(code, openAbs, closeAbs);
+    if (args.some((arg) => arg.text.trim() === argName)) return true;
+  }
+  return false;
+}
+
+// 检查同文件内的辅助函数定义是否已自带 prompt_cache_key。
+function helperFunctionHasCacheKey(code, helperVar) {
+  const re = new RegExp(`\\bfunction\\s+${escapeRegex(helperVar)}\\s*\\(`, "g");
+  for (const match of code.matchAll(re)) {
+    const openParen = match.index + match[0].length - 1;
+    const closeParen = findMatchingDelimiter(code, openParen, "(", ")");
+    if (closeParen === -1) continue;
+    let openBrace = closeParen + 1;
+    while (openBrace < code.length && /\s/.test(code[openBrace])) openBrace += 1;
+    if (code[openBrace] !== "{") continue;
+    const closeBrace = findMatchingDelimiter(code, openBrace, "{", "}");
+    if (closeBrace === -1) continue;
+    if (/\bprompt_cache_key\b/.test(code.slice(openBrace, closeBrace + 1))) return true;
+  }
+  return false;
+}
+
 // 判断对象字面量闭括号前是否已有尾部逗号或为空对象。
 function needsLeadingComma(objectTextInsideBraces) {
   const trimmed = objectTextInsideBraces.trimEnd();
@@ -435,31 +500,11 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
   }
 
   // 1. 定位 async query(...) 方法体，获取配置实参名和 this.queryChatCompletions(...) 调用。
-  const queryMatches = [...classBody.matchAll(/\basync\s+query\s*\(/g)];
-  if (queryMatches.length !== 1) {
-    return {
-      status: "incompatible",
-      changed: false,
-      code,
-      reason: `async query 定义命中 ${queryMatches.length} 次（预期 1 次）`,
-    };
+  const queryLoc = locateAsyncMethodBody(code, classRange, "query");
+  if (!queryLoc.ok) {
+    return { status: "incompatible", changed: false, code, reason: queryLoc.reason };
   }
-
-  const queryOpenParenAbs = classRange.start + queryMatches[0].index + queryMatches[0][0].length - 1;
-  const queryCloseParenAbs = findMatchingDelimiter(code, queryOpenParenAbs, "(", ")");
-  if (queryCloseParenAbs === -1) {
-    return { status: "incompatible", changed: false, code, reason: "无法定位 query 参数结尾" };
-  }
-  let queryOpenBraceAbs = queryCloseParenAbs + 1;
-  while (queryOpenBraceAbs < classRange.end && /\s/.test(code[queryOpenBraceAbs])) queryOpenBraceAbs += 1;
-  if (code[queryOpenBraceAbs] !== "{") {
-    return { status: "incompatible", changed: false, code, reason: "query 方法体起始异常" };
-  }
-  const queryCloseBraceAbs = findMatchingDelimiter(code, queryOpenBraceAbs, "{", "}");
-  if (queryCloseBraceAbs === -1) {
-    return { status: "incompatible", changed: false, code, reason: "无法定位 query 方法体结尾" };
-  }
-  const queryBody = code.slice(queryOpenBraceAbs, queryCloseBraceAbs + 1);
+  const { openBraceAbs: queryOpenBraceAbs, body: queryBody } = queryLoc;
 
   const queryCfgMatches = [
     ...queryBody.matchAll(/\bif\s*\(\s*!\s*([A-Za-z_$][\w$]*)\.apiUrl\s*\|\|\s*!\s*\1\.model\s*\)\s*throw\s+this\.missingApiKeyError\s*\(\s*\)/g),
@@ -491,16 +536,21 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
   }
 
   const callArgs = splitTopLevelArguments(code, callOpenParenAbs, callCloseParenAbs);
-  if (callArgs.length < 2 || !callArgs.some((arg) => arg.text.trim() === queryConfigVar)) {
-    return { status: "incompatible", changed: false, code, reason: "queryChatCompletions 参数列表与配置变量不匹配" };
+  if (callArgs.length < 2) {
+    return { status: "incompatible", changed: false, code, reason: "queryChatCompletions 参数列表过短" };
   }
 
   const lastArg = callArgs[callArgs.length - 1];
+  const hasDirectQueryConfig = callArgs.some((arg) => arg.text.trim() === queryConfigVar);
   const sessionOnlyMatch = /^(\s*)([A-Za-z_$][\w$]*)\?\.sessionId(\s*)$/.exec(lastArg.text);
   const alreadyGenerationMatch = /\bgenerationId\b/.test(lastArg.text);
+  const plainIdentTailMatch = /^\s*([A-Za-z_$][\w$]*)\s*$/.exec(lastArg.text);
 
   let callPatch = null;
-  if (sessionOnlyMatch) {
+  let sessionSource = "query";
+  let sessionConfigVar = queryConfigVar;
+
+  if (hasDirectQueryConfig && sessionOnlyMatch) {
     const [, leadWs, ctxVar, trailWs] = sessionOnlyMatch;
     // 仅命中 Relay 且无预设 sessionHeader 时切到 generationId，外部端点与已有预设保持原值。
     const guardedExpr = `((!${queryConfigVar}?.preset?.sessionHeader&&${targetRegexLiteral}.test(${queryConfigVar}?.apiUrl||""))?(${ctxVar}?.generationId||${ctxVar}?.sessionId):${ctxVar}?.sessionId)`;
@@ -509,7 +559,78 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
       end: lastArg.end,
       replacement: `${leadWs}${guardedExpr}${trailWs}`,
     };
-  } else if (!alreadyGenerationMatch) {
+  } else if (hasDirectQueryConfig && alreadyGenerationMatch) {
+    callPatch = null;
+  } else if (plainIdentTailMatch) {
+    // v17.13+：query 经 failover 传入候选配置与完整 label，粘性键在 queryChatCompletions 内解析。
+    const qccLoc = locateAsyncMethodBody(code, classRange, "queryChatCompletions");
+    if (!qccLoc.ok) {
+      return { status: "incompatible", changed: false, code, reason: qccLoc.reason };
+    }
+
+    const qccParams = splitTopLevelArguments(code, qccLoc.openParenAbs, qccLoc.closeParenAbs)
+      .map((arg) => arg.text.trim().replace(/\s*=[\s\S]*$/, "").trim());
+    const qccLastParam = qccParams[qccParams.length - 1] || "";
+    if (!/^[A-Za-z_$][\w$]*$/.test(qccLastParam)) {
+      return { status: "incompatible", changed: false, code, reason: "无法识别 queryChatCompletions 的 label 尾参名" };
+    }
+
+    const qccCfgVars = [...new Set([...qccLoc.body.matchAll(/\b([A-Za-z_$][\w$]*)\.preset\.label\b/g)].map((m) => m[1]))]
+      .filter((name) => qccParams.includes(name));
+    if (qccCfgVars.length !== 1) {
+      return {
+        status: "incompatible",
+        changed: false,
+        code,
+        reason: `queryChatCompletions 内 preset.label 配置变量命中 ${qccCfgVars.length} 个（预期 1 个）`,
+      };
+    }
+    const qccConfigVar = qccCfgVars[0];
+
+    const sessionAssignRe = new RegExp(
+      `\\b([A-Za-z_$][\\w$]*)\\s*(?<![=!<>])=(?!=)\\s*(${escapeRegex(qccLastParam)}\\?\\.sessionId)(?=\\s*(?:,|;|\\r|\\n|$))`,
+      "g",
+    );
+    const sessionAssignMatches = [...qccLoc.body.matchAll(sessionAssignRe)];
+    const hasGenInQcc = new RegExp(`\\b${escapeRegex(qccLastParam)}\\?\\.generationId\\b`).test(qccLoc.body);
+
+    if (sessionAssignMatches.length === 1) {
+      const match = sessionAssignMatches[0];
+      const [fullText, localKeyVar, rhsExpr] = match;
+      if (!hasRequestChatCompletionArg(code, qccLoc, localKeyVar)) {
+        return {
+          status: "incompatible",
+          changed: false,
+          code,
+          reason: `queryChatCompletions 中 ${localKeyVar} 未传入 requestChatCompletion`,
+        };
+      }
+      const rhsOffset = fullText.lastIndexOf(rhsExpr);
+      const exprStartAbs = qccLoc.openBraceAbs + match.index + rhsOffset;
+      const exprEndAbs = exprStartAbs + rhsExpr.length;
+      const guardedExpr = `((!${qccConfigVar}?.preset?.sessionHeader&&${targetRegexLiteral}.test(${qccConfigVar}?.apiUrl||""))?(${qccLastParam}?.generationId||${qccLastParam}?.sessionId):${qccLastParam}?.sessionId)`;
+      callPatch = {
+        start: exprStartAbs,
+        end: exprEndAbs,
+        replacement: guardedExpr,
+      };
+      sessionSource = "queryChatCompletions";
+      sessionConfigVar = qccConfigVar;
+    } else if (sessionAssignMatches.length === 0 && hasGenInQcc) {
+      callPatch = null;
+      sessionSource = "queryChatCompletions";
+      sessionConfigVar = qccConfigVar;
+    } else {
+      return {
+        status: "incompatible",
+        changed: false,
+        code,
+        reason: `queryChatCompletions 内 ${qccLastParam}?.sessionId 赋值锚点命中 ${sessionAssignMatches.length} 次（预期 1 次）`,
+      };
+    }
+  } else if (!hasDirectQueryConfig) {
+    return { status: "incompatible", changed: false, code, reason: "queryChatCompletions 参数列表与配置变量不匹配" };
+  } else {
     return {
       status: "incompatible",
       changed: false,
@@ -519,33 +640,11 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
   }
 
   // 2. 定位 async requestChatCompletion(...) 方法并动态解析混淆变量名。
-  const reqMatches = [...classBody.matchAll(/\basync\s+requestChatCompletion\s*\(/g)];
-  if (reqMatches.length !== 1) {
-    return {
-      status: "incompatible",
-      changed: false,
-      code,
-      reason: `async requestChatCompletion 定义命中 ${reqMatches.length} 次（预期 1 次）`,
-    };
+  const reqLoc = locateAsyncMethodBody(code, classRange, "requestChatCompletion");
+  if (!reqLoc.ok) {
+    return { status: "incompatible", changed: false, code, reason: reqLoc.reason };
   }
-
-  const reqOpenParenAbs = classRange.start + reqMatches[0].index + reqMatches[0][0].length - 1;
-  const reqCloseParenAbs = findMatchingDelimiter(code, reqOpenParenAbs, "(", ")");
-  if (reqCloseParenAbs === -1) {
-    return { status: "incompatible", changed: false, code, reason: "无法定位 requestChatCompletion 参数结尾" };
-  }
-
-  let reqOpenBraceAbs = reqCloseParenAbs + 1;
-  while (reqOpenBraceAbs < classRange.end && /\s/.test(code[reqOpenBraceAbs])) reqOpenBraceAbs += 1;
-  if (code[reqOpenBraceAbs] !== "{") {
-    return { status: "incompatible", changed: false, code, reason: "requestChatCompletion 方法体起始异常" };
-  }
-  const reqCloseBraceAbs = findMatchingDelimiter(code, reqOpenBraceAbs, "{", "}");
-  if (reqCloseBraceAbs === -1) {
-    return { status: "incompatible", changed: false, code, reason: "无法定位 requestChatCompletion 方法体结尾" };
-  }
-
-  const methodBody = code.slice(reqOpenBraceAbs, reqCloseBraceAbs + 1);
+  const { openBraceAbs: reqOpenBraceAbs, body: methodBody } = reqLoc;
 
   const sessionHeaderDeclMatches = [...methodBody.matchAll(/\b([A-Za-z_$][\w$]*)\s*=\s*([A-Za-z_$][\w$]*)\.preset\.sessionHeader\b/g)];
   if (sessionHeaderDeclMatches.length !== 1) {
@@ -594,8 +693,129 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
   }
   const sessionKeyVar = hdrSpreadMatches[0][1];
 
+  const relayCondition = `!${sessionHeaderVar}&&typeof ${sessionKeyVar}==="string"&&${SESSION_KEY_RE_LITERAL}.test(${sessionKeyVar})&&${targetRegexLiteral}.test(${configVar}.apiUrl||"")`;
+  const headerComma = needsLeadingComma(headersInner) ? "," : "";
+  const headerInsert = `${headerComma}...${targetMarker}${relayCondition}?{"session_id":${sessionKeyVar},"session-id":${sessionKeyVar},"thread-id":${sessionKeyVar}}:{}`;
+
+  // 严格校验 model 字段边界，拒绝 model: e.model.trim() 等复合表达式被截断。
+  const modelPropRe = new RegExp(`\\bmodel\\s*:\\s*${escapeRegex(configVar)}\\.model(?=\\s*(?:,|\\}|$))`, "g");
+  const apiUrlPropRe = new RegExp(`\\bapiUrl\\s*:\\s*${escapeRegex(configVar)}\\.apiUrl(?=\\s*(?:,|\\}|$))`, "g");
+
+  let bodyEdit = null;
+  let bodyMode = "inline";
+
   const bodyKeyMatches = [...methodBody.matchAll(/\bbody\s*:\s*\{/g)];
-  if (bodyKeyMatches.length !== 1) {
+  if (bodyKeyMatches.length === 1) {
+    const bodyOpenAbs = reqOpenBraceAbs + bodyKeyMatches[0].index + bodyKeyMatches[0][0].length - 1;
+    const bodyCloseAbs = findMatchingDelimiter(code, bodyOpenAbs, "{", "}");
+    if (bodyCloseAbs === -1) {
+      return { status: "incompatible", changed: false, code, reason: "无法定位 body 对象结尾" };
+    }
+    const bodyInner = code.slice(bodyOpenAbs + 1, bodyCloseAbs);
+
+    // 若上游自身已写入 prompt_cache_key，直接跳过并提醒人工核对。
+    if (/\bprompt_cache_key\b/.test(bodyInner)) {
+      return {
+        status: "incompatible",
+        changed: false,
+        code,
+        reason: "上游已自带 prompt_cache_key，已自动跳过，请人工核对是否还需要本地补丁",
+      };
+    }
+
+    const modelPropMatches = [...bodyInner.matchAll(modelPropRe)];
+    if (modelPropMatches.length !== 1 || !/\bmessages\s*:/.test(bodyInner)) {
+      return {
+        status: "incompatible",
+        changed: false,
+        code,
+        reason: "body 缺少唯一的简单 model:<cfg>.model 或 messages 字段锚点",
+      };
+    }
+
+    const bodyComma = needsLeadingComma(bodyInner) ? "," : "";
+    bodyEdit = {
+      start: bodyCloseAbs,
+      end: bodyCloseAbs,
+      replacement: `${bodyComma}...${relayCondition}?{prompt_cache_key:${sessionKeyVar}}:{}`,
+    };
+  } else if (bodyKeyMatches.length === 0) {
+    // v17.13+：body 由闭包构建器 y=(A,T)=>buildBody({model:e.model,messages:n,apiUrl:e.apiUrl,...}) 生成。
+    const builderRe = /\b([A-Za-z_$][\w$]*)\s*(?<![=!<>])=(?!=)\s*(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>\s*([A-Za-z_$][\w$]*)\s*\(\s*\{/g;
+    const validBuilders = [];
+    for (const bm of methodBody.matchAll(builderRe)) {
+      const argOpenAbs = reqOpenBraceAbs + bm.index + bm[0].length - 1;
+      const argCloseAbs = findMatchingDelimiter(code, argOpenAbs, "{", "}");
+      if (argCloseAbs === -1) continue;
+      const argInner = code.slice(argOpenAbs + 1, argCloseAbs);
+      if (/\bprompt_cache_key\b/.test(argInner)) {
+        return {
+          status: "incompatible",
+          changed: false,
+          code,
+          reason: "上游已自带 prompt_cache_key，已自动跳过，请人工核对是否还需要本地补丁",
+        };
+      }
+      if (
+        [...argInner.matchAll(modelPropRe)].length === 1
+        && [...argInner.matchAll(apiUrlPropRe)].length === 1
+        && /\bmessages\s*:/.test(argInner)
+      ) {
+        validBuilders.push({ fnVar: bm[1], helperVar: bm[2] });
+      }
+    }
+    if (validBuilders.length !== 1) {
+      return {
+        status: "incompatible",
+        changed: false,
+        code,
+        reason: `requestChatCompletion 内 body 构建器命中 ${validBuilders.length} 次（预期 1 次）`,
+      };
+    }
+
+    const { fnVar, helperVar } = validBuilders[0];
+    if (helperFunctionHasCacheKey(code, helperVar)) {
+      return {
+        status: "incompatible",
+        changed: false,
+        code,
+        reason: "上游已自带 prompt_cache_key，已自动跳过，请人工核对是否还需要本地补丁",
+      };
+    }
+
+    const bodyCallRe = new RegExp(`\\bbody\\s*:\\s*(${escapeRegex(fnVar)}\\s*\\()`, "g");
+    const bodyCallMatches = [...methodBody.matchAll(bodyCallRe)];
+    if (bodyCallMatches.length !== 1) {
+      return {
+        status: "incompatible",
+        changed: false,
+        code,
+        reason: `requestChatCompletion 内 body:${fnVar}(...) 调用命中 ${bodyCallMatches.length} 次（预期 1 次）`,
+      };
+    }
+
+    const callMatch = bodyCallMatches[0];
+    const callExprStartAbs = reqOpenBraceAbs + callMatch.index + callMatch[0].length - callMatch[1].length;
+    const bodyCallOpenParenAbs = reqOpenBraceAbs + callMatch.index + callMatch[0].length - 1;
+    const bodyCallCloseParenAbs = findMatchingDelimiter(code, bodyCallOpenParenAbs, "(", ")");
+    if (bodyCallCloseParenAbs === -1) {
+      return { status: "incompatible", changed: false, code, reason: "无法定位 body 构建器调用结尾" };
+    }
+
+    let afterCallIdx = bodyCallCloseParenAbs + 1;
+    while (afterCallIdx < code.length && /\s/.test(code[afterCallIdx])) afterCallIdx += 1;
+    if (code[afterCallIdx] !== "," && code[afterCallIdx] !== "}") {
+      return { status: "incompatible", changed: false, code, reason: "body 构建器调用后存在复合表达式，拒绝自动修改" };
+    }
+
+    const origBodyExpr = code.slice(callExprStartAbs, bodyCallCloseParenAbs + 1);
+    bodyEdit = {
+      start: callExprStartAbs,
+      end: bodyCallCloseParenAbs + 1,
+      replacement: `{...${origBodyExpr},...${relayCondition}?{prompt_cache_key:${sessionKeyVar}}:{}}`,
+    };
+    bodyMode = "builder";
+  } else {
     return {
       status: "incompatible",
       changed: false,
@@ -603,45 +823,11 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
       reason: `requestChatCompletion 内 body 对象命中 ${bodyKeyMatches.length} 次（预期 1 次）`,
     };
   }
-  const bodyOpenAbs = reqOpenBraceAbs + bodyKeyMatches[0].index + bodyKeyMatches[0][0].length - 1;
-  const bodyCloseAbs = findMatchingDelimiter(code, bodyOpenAbs, "{", "}");
-  if (bodyCloseAbs === -1) {
-    return { status: "incompatible", changed: false, code, reason: "无法定位 body 对象结尾" };
-  }
-  const bodyInner = code.slice(bodyOpenAbs + 1, bodyCloseAbs);
-
-  // 若上游自身已写入 prompt_cache_key，直接跳过并提醒人工核对。
-  if (/\bprompt_cache_key\b/.test(bodyInner)) {
-    return {
-      status: "incompatible",
-      changed: false,
-      code,
-      reason: "上游已自带 prompt_cache_key，已自动跳过，请人工核对是否还需要本地补丁",
-    };
-  }
-
-  // 严格校验 model 字段边界，拒绝 model: e.model.trim() 等复合表达式被截断。
-  const modelPropRe = new RegExp(`\\bmodel\\s*:\\s*${escapeRegex(configVar)}\\.model(?=\\s*(?:,|\\}|$))`, "g");
-  const modelPropMatches = [...bodyInner.matchAll(modelPropRe)];
-  if (modelPropMatches.length !== 1 || !/\bmessages\s*:/.test(bodyInner)) {
-    return {
-      status: "incompatible",
-      changed: false,
-      code,
-      reason: "body 缺少唯一的简单 model:<cfg>.model 或 messages 字段锚点",
-    };
-  }
-
-  const relayCondition = `!${sessionHeaderVar}&&typeof ${sessionKeyVar}==="string"&&${SESSION_KEY_RE_LITERAL}.test(${sessionKeyVar})&&${targetRegexLiteral}.test(${configVar}.apiUrl||"")`;
-  const headerComma = needsLeadingComma(headersInner) ? "," : "";
-  const headerInsert = `${headerComma}...${targetMarker}${relayCondition}?{"session_id":${sessionKeyVar},"session-id":${sessionKeyVar},"thread-id":${sessionKeyVar}}:{}`;
-  const bodyComma = needsLeadingComma(bodyInner) ? "," : "";
-  const bodyInsert = `${bodyComma}...${relayCondition}?{prompt_cache_key:${sessionKeyVar}}:{}`;
 
   // 收集所有替换点并按起点倒序切片拼接，保证下标不串位且不受 $ 特殊替换语法影响。
   const edits = [
     { start: headersCloseAbs, end: headersCloseAbs, replacement: headerInsert },
-    { start: bodyCloseAbs, end: bodyCloseAbs, replacement: bodyInsert },
+    bodyEdit,
   ];
   if (callPatch) edits.push(callPatch);
   edits.sort((a, b) => b.start - a.start);
@@ -668,6 +854,9 @@ export function applyCacheKeyPatch(code, relayPolicy = DEFAULT_RELAY_POLICY) {
     reason: "锚点匹配完整且语法校验通过",
     details: {
       queryConfigVar,
+      sessionConfigVar,
+      sessionSource,
+      bodyMode,
       configVar,
       sessionHeaderVar,
       sessionKeyVar,

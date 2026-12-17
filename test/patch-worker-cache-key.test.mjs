@@ -710,7 +710,7 @@ test("reconcileWorkerPatches 覆盖全流程：发现、补丁、版本缓存失
     assert.equal(readAutoPatchControl(dataDir).paused, true);
     assert.equal(sha256Text(fs.readFileSync(cacheWorker, "utf8")), origSha);
     assert.equal(PATCH_VERSION, "v3");
-    assert.equal(PATCH_ENGINE_REV, 4);
+    assert.equal(PATCH_ENGINE_REV, 5);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
@@ -1203,4 +1203,267 @@ test("直调 scripts/patch-worker-cache-key.mjs 支持 --apply/--restore/--relay
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }
+});
+
+// 构造模拟 v17.13+ 结构的压缩源码（query 经 failover 传参、queryChatCompletions 解 sessionId、body 走构建器闭包）。
+function buildSampleV1713WorkerBundle(opts = {}) {
+  const {
+    queryCfgVar = "r",
+    candCfgVar = "g",
+    queryLabelVar = "i",
+    qccCfgVar = "o",
+    qccLabelVar = "c",
+    qccSessVar = "u",
+    qccSessRhs = `${qccLabelVar}?.sessionId`,
+    passSessToReq = true,
+    cfgVar = "e",
+    keyVar = "r",
+    msgVar = "n",
+    maxTokVar = "o",
+    reqIdVar = "i",
+    sigVar = "a",
+    liveVar = "c",
+    sessVar = "l",
+    reasonVar = "u",
+    hdrVar = "g",
+    builderFnVar = "y",
+    helperFnVar = "hIe",
+    modelExpr = `${cfgVar}.model`,
+    builderExtra = "",
+    helperExtra = "",
+    bodyCallSuffix = "",
+  } = opts;
+
+  const reqSessArg = passSessToReq ? qccSessVar : "void 0";
+  return [
+    "#!/usr/bin/env bun",
+    "const observerGenerationId = 'gen-ref';",
+    "class BaseProvider {}",
+    `function ${helperFnVar}(t){ return { model: t.model, messages: t.messages, temperature: t.omitTemperature ? undefined : .3${helperExtra} }; }`,
+    `var ORProvider = class extends BaseProvider {`,
+    `  providerName="OpenRouter";`,
+    `  async requestChatCompletion(a,b,c){ return sendReq({url:a,headers:{"Content-Type":"application/json","x-client-request-id":b},body:{model:c,messages:[]}}); }`,
+    `};`,
+    `var CompatProvider = class extends BaseProvider {`,
+    `  providerName="OpenAI-compatible";`,
+    `  missingApiKeyError(){ return new Error("missing"); }`,
+    `  conversationToOpenAIMessages(m){ return m; }`,
+    `  async query(e,${queryCfgVar},n,o,s,${queryLabelVar}){`,
+    `    if(!${queryCfgVar}.apiUrl||!${queryCfgVar}.model)throw this.missingApiKeyError();`,
+    `    let {result:d}=await runFailover({initial:${queryCfgVar}},(${candCfgVar})=>runPool({poolId:"p"},({key:k,poolSize:ps})=>this.queryChatCompletions(e,k,ps,${candCfgVar},n,o,s,${queryLabelVar})));`,
+    `    return d;`,
+    `  }`,
+    `  async requestChatCompletion(${cfgVar},${keyVar},${msgVar},${maxTokVar},s,${reqIdVar},${sigVar},${liveVar},${sessVar},${reasonVar},d,p=!1,m=!1){`,
+    `    let f=${cfgVar}.preset.label,${hdrVar}=${cfgVar}.preset.sessionHeader;`,
+    `    let ${builderFnVar}=(A,T)=>${helperFnVar}({model:${modelExpr},messages:${msgVar},apiUrl:${cfgVar}.apiUrl,liveness:${liveVar},reasoning:${reasonVar},extraBody:${cfgVar}.extraBody,plainText:${cfgVar}.plainText,answerOnly:m,forceReasoningOff:p,omitReasoning:A,omitTemperature:T${builderExtra}});`,
+    `    let b=(A,T)=>sendReq({`,
+    `      url:${cfgVar}.apiUrl,`,
+    `      headers:{"Content-Type":"application/json","x-client-request-id":${reqIdVar},...${keyVar}?{Authorization:\`Bearer \${${keyVar}}\`}:{},...${hdrVar}&&${sessVar}?{[${hdrVar}]:${sessVar}}:{}},`,
+    `      body:${builderFnVar}(A,T)${bodyCallSuffix},`,
+    `      maxOutputTokens:${maxTokVar}+(A?0:s)`,
+    `    });`,
+    `    try{ return await b(!1,!1); }catch(err){ inspectBody(${builderFnVar}(!0,!1)); return await b(!0,!1); }`,
+    `  }`,
+    `  async queryChatCompletions(e,r,n,${qccCfgVar},s,i,a,${qccLabelVar}){`,
+    `    let l=this.conversationToOpenAIMessages(e),${qccSessVar}=${qccSessRhs},d=${qccCfgVar}.preset.label;`,
+    `    return this.requestChatCompletion(${qccCfgVar},r,l,1024,0,"req-v1713",s,null,${reqSessArg},void 0,${qccLabelVar}?.onUsage,!1,!1);`,
+    `  }`,
+    `};`,
+    "globalThis.__CompatProvider = CompatProvider;",
+    "globalThis.__ORProvider = ORProvider;",
+  ].join("\n");
+}
+
+function executeV1713PatchedBundle(code, options = {}) {
+  const captured = [];
+  const inspectedBodies = [];
+  let failFirst = options.failFirst === true;
+  const sandbox = {
+    runFailover: async ({ initial }, fn) => {
+      const candidate = options.failoverCandidate ?? initial;
+      return { result: await fn(candidate) };
+    },
+    runPool: async (_opts, fn) => fn({ key: "test-api-key", poolSize: 1 }),
+    inspectBody: (body) => {
+      inspectedBodies.push(body);
+    },
+    sendReq: async (req) => {
+      captured.push(req);
+      if (failFirst) {
+        failFirst = false;
+        throw new Error("retryable temperature error");
+      }
+      return { ok: true };
+    },
+  };
+  const stripped = code.replace(/^#![^\r\n]*/, "");
+  vm.runInNewContext(stripped, sandbox);
+  return {
+    CompatProvider: sandbox.__CompatProvider,
+    ORProvider: sandbox.__ORProvider,
+    captured,
+    inspectedBodies,
+  };
+}
+
+test("v17.13+ 结构（failover 候选配置 + body 构建器）精准注入、支持重试与候选切换且幂等", async () => {
+  const source = buildSampleV1713WorkerBundle();
+  const first = applyCacheKeyPatch(source);
+  assert.equal(first.status, "patchable");
+  assert.equal(first.changed, true);
+  assert.equal(first.details.sessionSource, "queryChatCompletions");
+  assert.equal(first.details.bodyMode, "builder");
+  assert.equal(first.details.sessionConfigVar, "o");
+  assert.ok(first.code.includes(PATCH_MARKER));
+
+  // 二次校验必须判定已打补丁，切自定义策略必须识别 policy_changed。
+  const second = applyCacheKeyPatch(first.code);
+  assert.equal(second.status, "already_patched");
+  assert.equal(second.code, first.code);
+  const customPolicy = parseRelayPolicy("http://127.0.0.1:20200", { explicit: true });
+  assert.equal(applyCacheKeyPatch(first.code, customPolicy).status, "policy_changed");
+
+  // 1. 本机 Relay（含首次抛错后重试路径）：发送头与 body 均带粘性键，且 catch 内校验闭包未被污染。
+  const { CompatProvider, captured, inspectedBodies } = executeV1713PatchedBundle(first.code, { failFirst: true });
+  const compat = new CompatProvider();
+  await compat.query(
+    [{ role: "user", content: "hi" }],
+    { apiUrl: "http://localhost:10100/v1/chat/completions", model: "example-model", preset: { label: "Custom" } },
+    null,
+    1000,
+    null,
+    { sessionId: "sess-fallback", generationId: "gen-v1713-001" },
+  );
+  assert.equal(captured.length, 2);
+  for (const req of captured) {
+    assert.equal(req.headers.session_id, "gen-v1713-001");
+    assert.equal(req.headers["session-id"], "gen-v1713-001");
+    assert.equal(req.headers["thread-id"], "gen-v1713-001");
+    assert.equal(req.body.prompt_cache_key, "gen-v1713-001");
+  }
+  assert.equal(inspectedBodies.length, 1);
+  assert.equal("prompt_cache_key" in inspectedBodies[0], false);
+
+  // 2. 缺失 generationId 时回退 sessionId；带 sessionHeader 预设与外部端点保持零改变。
+  await compat.query(
+    [{ role: "user", content: "hi" }],
+    { apiUrl: "http://127.0.0.1:10101/v1/chat/completions", model: "example-model", preset: { label: "Custom" } },
+    null,
+    1000,
+    null,
+    { sessionId: "sess-only-1713" },
+  );
+  assert.equal(captured[2].headers.session_id, "sess-only-1713");
+  assert.equal(captured[2].body.prompt_cache_key, "sess-only-1713");
+
+  await compat.query(
+    [{ role: "user", content: "hi" }],
+    {
+      apiUrl: "http://localhost:10100/v1/chat/completions",
+      model: "example-model",
+      preset: { label: "OpenCode Go", sessionHeader: "x-opencode-session" },
+    },
+    null,
+    1000,
+    null,
+    { sessionId: "stable-sess", generationId: "gen-ignored" },
+  );
+  assert.equal(captured[3].headers["x-opencode-session"], "stable-sess");
+  assert.equal("session_id" in captured[3].headers, false);
+  assert.equal("prompt_cache_key" in captured[3].body, false);
+
+  // 3. failover 切到本机 Relay 时应按实际候选配置注入；从 Relay 切到外部端点时不得注入。
+  const hopToRelay = executeV1713PatchedBundle(first.code, {
+    failoverCandidate: {
+      apiUrl: "http://127.0.0.1:10100/v1/chat/completions",
+      model: "example-model",
+      preset: { label: "Custom" },
+    },
+  });
+  await new hopToRelay.CompatProvider().query(
+    [{ role: "user", content: "hi" }],
+    { apiUrl: "https://api.example.com/v1/chat/completions", model: "example-model", preset: { label: "External" } },
+    null,
+    1000,
+    null,
+    { sessionId: "sess-ext", generationId: "gen-hop-relay" },
+  );
+  assert.equal(hopToRelay.captured[0].headers.session_id, "gen-hop-relay");
+  assert.equal(hopToRelay.captured[0].body.prompt_cache_key, "gen-hop-relay");
+
+  const hopToExternal = executeV1713PatchedBundle(first.code, {
+    failoverCandidate: {
+      apiUrl: "https://api.example.com/v1/chat/completions",
+      model: "example-model",
+      preset: { label: "External" },
+    },
+  });
+  await new hopToExternal.CompatProvider().query(
+    [{ role: "user", content: "hi" }],
+    { apiUrl: "http://localhost:10100/v1/chat/completions", model: "example-model", preset: { label: "Custom" } },
+    null,
+    1000,
+    null,
+    { sessionId: "sess-relay", generationId: "gen-hop-ext" },
+  );
+  assert.equal("session_id" in hopToExternal.captured[0].headers, false);
+  assert.equal("prompt_cache_key" in hopToExternal.captured[0].body, false);
+});
+
+test("v17.13+ 重命名混淆变量可自动绑定，结构漂移与上游自带 prompt_cache_key 严格拒绝", async () => {
+  const renamed = buildSampleV1713WorkerBundle({
+    queryCfgVar: "primaryCfg",
+    candCfgVar: "hopCfg",
+    queryLabelVar: "reqMeta",
+    qccCfgVar: "targetCfg",
+    qccLabelVar: "metaObj",
+    qccSessVar: "stickyKey",
+    cfgVar: "cfgArg",
+    keyVar: "secretKey",
+    msgVar: "msgArr",
+    maxTokVar: "maxOut",
+    reqIdVar: "attemptId",
+    sigVar: "abortSig",
+    liveVar: "liveOpt",
+    sessVar: "convKey",
+    reasonVar: "reasonOpt",
+    hdrVar: "sessHdr",
+    builderFnVar: "makeBody",
+    helperFnVar: "composePayload",
+  });
+  const okRes = applyCacheKeyPatch(renamed);
+  assert.equal(okRes.status, "patchable");
+  assert.equal(okRes.details.sessionConfigVar, "targetCfg");
+  assert.equal(okRes.details.configVar, "cfgArg");
+  assert.equal(okRes.details.sessionHeaderVar, "sessHdr");
+  assert.equal(okRes.details.sessionKeyVar, "convKey");
+
+  const { CompatProvider, captured } = executeV1713PatchedBundle(okRes.code);
+  await new CompatProvider().query(
+    [{ role: "user", content: "hello" }],
+    { apiUrl: "http://localhost:10100/v1/chat/completions", model: "example-model", preset: { label: "Custom" } },
+    null,
+    1000,
+    null,
+    { sessionId: "s-1", generationId: "g-renamed" },
+  );
+  assert.equal(captured[0].headers.session_id, "g-renamed");
+  assert.equal(captured[0].body.prompt_cache_key, "g-renamed");
+
+  // 1. 构建器入参对象或外部辅助函数已出现 prompt_cache_key 时必须停下拒绝。
+  const builderHasKey = buildSampleV1713WorkerBundle({ builderExtra: ",prompt_cache_key:l" });
+  const builderHasKeyRes = applyCacheKeyPatch(builderHasKey);
+  assert.equal(builderHasKeyRes.status, "incompatible");
+  assert.match(builderHasKeyRes.reason, /prompt_cache_key/);
+
+  const helperHasKey = buildSampleV1713WorkerBundle({ helperExtra: ",prompt_cache_key:t.sessionKey" });
+  const helperHasKeyRes = applyCacheKeyPatch(helperHasKey);
+  assert.equal(helperHasKeyRes.status, "incompatible");
+  assert.match(helperHasKeyRes.reason, /prompt_cache_key/);
+
+  // 2. 复合 model 表达式、body 调用后存在复合表达式、sessionId 复合右值或未传给 requestChatCompletion 均拒绝。
+  assert.equal(applyCacheKeyPatch(buildSampleV1713WorkerBundle({ modelExpr: "e.model.trim()" })).status, "incompatible");
+  assert.equal(applyCacheKeyPatch(buildSampleV1713WorkerBundle({ bodyCallSuffix: " || {}" })).status, "incompatible");
+  assert.equal(applyCacheKeyPatch(buildSampleV1713WorkerBundle({ qccSessRhs: "c?.sessionId.trim()" })).status, "incompatible");
+  assert.equal(applyCacheKeyPatch(buildSampleV1713WorkerBundle({ passSessToReq: false })).status, "incompatible");
 });

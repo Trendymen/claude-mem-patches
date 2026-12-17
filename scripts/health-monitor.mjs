@@ -714,12 +714,26 @@ export async function runMonitorOnce(deps = {}) {
   if (notifyMode !== "auto" && notifyMode !== "none") {
     throw new Error(`notifyMode 仅支持 auto 或 none，收到: ${notifyMode}`);
   }
-  const logFile = deps.logFile ?? null;
-  const statePath = deps.statePath ?? path.join(dataDir, "state", "health-monitor-state.json");
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  const rawLogFile = typeof deps.logFile === "string" && deps.logFile.trim() ? deps.logFile.trim() : null;
+  const logFile = rawLogFile
+    ? (pathMod.isAbsolute(rawLogFile) || path.isAbsolute(rawLogFile) || (platform === "win32" && /^[A-Za-z]:[\\/]/.test(rawLogFile))
+      ? rawLogFile
+      : path.resolve(rawLogFile))
+    : null;
+  const notifyOpenPath = logFile || pathMod.join(dataDir, "logs", "health-monitor.log");
+  const statePath = deps.statePath ?? pathMod.join(dataDir, "state", "health-monitor-state.json");
   const readState = deps.readState ?? readJsonSafe;
   const saveState = deps.saveState ?? ((p, st) => saveStateAtomic(p, st, platform));
   const collect = deps.collect ?? collectSnapshot;
-  const notify = deps.notify ?? ((payload) => sendNotification(payload, { notifyMode, strict: false, platform }));
+  const sendNotify = deps.sendNotification ?? sendNotification;
+  const notify = deps.notify ?? ((payload, extraOpts = {}) => sendNotify(payload, {
+    notifyMode,
+    strict: false,
+    platform,
+    openPath: notifyOpenPath,
+    ...extraOpts,
+  }));
 
   let defaultLog = console.log;
   let defaultLogError = console.error;
@@ -778,7 +792,7 @@ export async function runMonitorOnce(deps = {}) {
       for (const item of patchNotifications) {
         let notifyRes = null;
         try {
-          notifyRes = notify(item.payload);
+          notifyRes = notify(item.payload, { group: "com.claude-mem.health-monitor.patch" });
         } catch (patchNotifyErr) {
           logError(`[${new Date(patchNowMs).toISOString()}] [WARN] 发送补丁通知失败: ${formatErrorMessage(patchNotifyErr)}`);
           continue;
@@ -812,7 +826,7 @@ export async function runMonitorOnce(deps = {}) {
   if (action.type === "alert" || action.type === "recovery") {
     let notifyRes = null;
     try {
-      notifyRes = notify(action);
+      notifyRes = notify(action, { group: "com.claude-mem.health-monitor.health" });
     } catch (notifyErr) {
       const fallbackState = {
         ...mergedNextState,
@@ -980,7 +994,12 @@ async function main() {
         body: "如果看到这条弹窗，说明 API 异常和恢复预警都能正常送达。",
         sound: "Glass",
       },
-      { notifyMode, strict: notifyMode !== "none" },
+      {
+        notifyMode,
+        strict: notifyMode !== "none",
+        openPath: logFile || path.join(dataDir, "logs", "health-monitor.log"),
+        group: "com.claude-mem.health-monitor.test",
+      },
     );
     console.log(JSON.stringify({ ok: true, tested: true, ...res }));
     return;

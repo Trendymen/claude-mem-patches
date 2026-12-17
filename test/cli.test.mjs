@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { runCli } from "../bin/claude-mem-patches.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const BIN_PATH = path.join(REPO_ROOT, "bin", "claude-mem-patches.mjs");
@@ -29,6 +30,7 @@ function makeIsolatedEnv(tmpHome, extra = {}) {
     "claude_mem_auto_patch",
     "claude_mem_notify",
     "claude_mem_node_path",
+    "claude_mem_terminal_notifier",
   ]);
   const env = {};
   for (const [k, v] of Object.entries(process.env)) {
@@ -360,6 +362,89 @@ test("CLI deploy、monitor（含无 --log-file 纯 JSON 隔离与 test-notify）
       assert.equal(schedUninstallJson.dryRun, true);
       assert.equal(schedUninstallJson.uninstalled, false);
     }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("runCli monitor test-notify 与 monitor run 正确透传 --log-file/默认日志 openPath 与通知分组", async () => {
+  const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cm-cli-notify-"));
+  try {
+    const dataDir = path.join(tmpHome, ".claude-mem");
+    const claudeDir = path.join(tmpHome, ".claude");
+    const customLog = path.join(dataDir, "logs", "custom-alert.log");
+    fs.mkdirSync(dataDir, { recursive: true });
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dataDir, "settings.json"),
+      JSON.stringify({ CLAUDE_MEM_WORKER_HOST: "127.0.0.1", CLAUDE_MEM_WORKER_PORT: "1" }),
+      "utf8",
+    );
+
+    // 1. monitor test-notify 支持 --data-dir 与 --log-file，优先使用显式 --log-file 并带 test 分组。
+    const testCalls = [];
+    let out1 = "";
+    const code1 = await runCli(
+      ["monitor", "test-notify", "--data-dir", "/Users/demo/.claude-mem", "--log-file", "/Users/demo/.claude-mem/logs/custom-alert.log", "--json"],
+      {
+        platform: "darwin",
+        homeDir: "/Users/demo",
+        env: { HOME: "/Users/demo" },
+        stdout: (t) => { out1 += t; },
+        stderr: () => {},
+        sendNotification: (payload, opts) => {
+          testCalls.push({ payload, opts });
+          return { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" };
+        },
+      },
+    );
+    assert.equal(code1, 0);
+    assert.equal(JSON.parse(out1).channel, "terminal-notifier");
+    assert.equal(testCalls.length, 1);
+    assert.equal(testCalls[0].opts.group, "com.claude-mem.health-monitor.test");
+    assert.equal(testCalls[0].opts.openPath, "/Users/demo/.claude-mem/logs/custom-alert.log");
+
+    // 2. monitor test-notify 未传 --data-dir/--log-file 时，按目标平台拼接默认 <homeDir>/.claude-mem/logs/health-monitor.log。
+    const defaultCalls = [];
+    const code2 = await runCli(
+      ["monitor", "test-notify", "--json"],
+      {
+        platform: "darwin",
+        homeDir: "/Users/demo",
+        env: { HOME: "/Users/demo" },
+        stdout: () => {},
+        stderr: () => {},
+        sendNotification: (payload, opts) => {
+          defaultCalls.push({ payload, opts });
+          return { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" };
+        },
+      },
+    );
+    assert.equal(code2, 0);
+    assert.equal(defaultCalls.length, 1);
+    assert.equal(defaultCalls[0].opts.group, "com.claude-mem.health-monitor.test");
+    assert.equal(defaultCalls[0].opts.openPath, "/Users/demo/.claude-mem/logs/health-monitor.log");
+
+    // 3. monitor run 触发告警时透传 health 分组与 --log-file 路径。
+    const runCalls = [];
+    const code3 = await runCli(
+      ["monitor", "run", "--no-auto-patch", "--data-dir", dataDir, "--claude-dir", claudeDir, "--log-file", customLog, "--json"],
+      {
+        platform: process.platform,
+        homeDir: tmpHome,
+        env: { HOME: tmpHome, USERPROFILE: tmpHome },
+        stdout: () => {},
+        stderr: () => {},
+        sendNotification: (payload, opts) => {
+          runCalls.push({ payload, opts });
+          return { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" };
+        },
+      },
+    );
+    assert.equal(code3, 0);
+    assert.equal(runCalls.length, 1);
+    assert.equal(runCalls[0].opts.group, "com.claude-mem.health-monitor.health");
+    assert.equal(runCalls[0].opts.openPath, customLog);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
   }

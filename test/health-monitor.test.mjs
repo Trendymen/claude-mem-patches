@@ -922,11 +922,11 @@ test("直调 scripts/health-monitor.mjs 完整覆盖 --status/--dry-run/--no-aut
     assert.equal(skippedValErr.status, 1);
     assert.equal(fs.existsSync(path.join(dataDir, "logs", "c.log")), false);
 
-    // 5. --test-notify --notify none 返回成功 JSON。
+    // 5. --test-notify --notify none 返回成功 JSON，且兼容 --log-file 与 --data-dir。
     const testNotifyNone = JSON.parse(
       execFileSync(
         process.execPath,
-        [MONITOR_SCRIPT_PATH, "--test-notify", "--notify", "none"],
+        [MONITOR_SCRIPT_PATH, "--test-notify", "--notify", "none", "--data-dir", dataDir, "--log-file", logFile],
         { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], env: cleanEnv, windowsHide: true },
       ),
     );
@@ -934,5 +934,81 @@ test("直调 scripts/health-monitor.mjs 完整覆盖 --status/--dry-run/--no-aut
     assert.equal(testNotifyNone.skipped, true);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+test("runMonitorOnce 透传 patch/health 分组并按平台归一化默认与相对 logFile 的通知 openPath", async () => {
+  const capturedCalls = [];
+  const makePatchResult = () => ({
+    patchedFiles: [{ path: "/Users/demo/worker-service.cjs" }],
+    restartResult: { ok: true, newPid: 9999 },
+    incompatibleFiles: [],
+    errors: [],
+    nextPatchState: {
+      files: {},
+      lastRestartAt: BASE_NOW,
+      lastRestartAttemptAt: BASE_NOW,
+      pendingRestart: false,
+      pendingRestartOldPid: null,
+      lastPatchErrorNotifyAt: 0,
+      notifiedIncompatibleHashes: {},
+      lastCheckedAt: BASE_NOW,
+    },
+  });
+
+  // 1. 未传 logFile 时，使用平台一致路径拼接默认 <dataDir>/logs/health-monitor.log，并区分 patch/health 分组。
+  await runMonitorOnce({
+    platform: "darwin",
+    dataDir: "/Users/demo/.claude-mem",
+    statePath: "/Users/demo/.claude-mem/state/health-monitor-state.json",
+    nowMs: BASE_NOW,
+    enableAutoPatch: true,
+    readAutoPatchControl: () => ({ paused: false }),
+    readState: () => ({ status: "ok", lastAlertAt: 0, lastAlertSignature: "" }),
+    saveState: () => {},
+    reconcilePatch: async () => makePatchResult(),
+    collect: async () => healthySnapshot({ workerHealth: { ok: false, status: null, error: "ECONNREFUSED" } }),
+    log: () => {},
+    logError: () => {},
+    sendNotification: (payload, opts) => {
+      capturedCalls.push({ payload, opts });
+      return { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" };
+    },
+  });
+
+  assert.equal(capturedCalls.length, 2);
+  assert.equal(capturedCalls[0].opts.group, "com.claude-mem.health-monitor.patch");
+  assert.equal(capturedCalls[0].opts.openPath, "/Users/demo/.claude-mem/logs/health-monitor.log");
+  assert.equal(capturedCalls[1].opts.group, "com.claude-mem.health-monitor.health");
+  assert.equal(capturedCalls[1].opts.openPath, "/Users/demo/.claude-mem/logs/health-monitor.log");
+
+  // 2. 显式传入相对 logFile 时，归一化为绝对路径再传入 openPath。
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cm-rel-log-"));
+  const origCwd = process.cwd();
+  try {
+    process.chdir(tmpDir);
+    const relCalls = [];
+    await runMonitorOnce({
+      dataDir: path.join(tmpDir, "data"),
+      statePath: path.join(tmpDir, "data", "state", "state.json"),
+      logFile: path.join("custom-logs", "monitor.log"),
+      nowMs: BASE_NOW,
+      enableAutoPatch: false,
+      readAutoPatchControl: () => ({ paused: false }),
+      readState: () => ({ status: "ok", lastAlertAt: 0, lastAlertSignature: "" }),
+      saveState: () => {},
+      collect: async () => healthySnapshot({ workerHealth: { ok: false, status: null, error: "ECONNREFUSED" } }),
+      sendNotification: (payload, opts) => {
+        relCalls.push({ payload, opts });
+        return { delivered: true, skipped: false, degraded: false };
+      },
+    });
+    assert.equal(relCalls.length, 1);
+    assert.equal(relCalls[0].opts.group, "com.claude-mem.health-monitor.health");
+    assert.equal(path.isAbsolute(relCalls[0].opts.openPath), true);
+    assert.equal(relCalls[0].opts.openPath, path.resolve("custom-logs", "monitor.log"));
+  } finally {
+    process.chdir(origCwd);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -13,6 +13,7 @@ const WINDOWS_RETRY_DELAYS_MS = [50, 100, 200, 400];
 const DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_LOG_KEEP_FILES = 3;
 const WINDOWS_TOAST_AUMID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
+const ALLOWED_NOTIFIER_URL_PROTOCOLS = new Set(["file:", "http:", "https:"]);
 
 // 使用 SharedArrayBuffer 做无忙等同步退避等待。
 function syncSleepMs(ms) {
@@ -692,6 +693,189 @@ export function buildOsascriptArgs(payload = {}) {
   ];
 }
 
+// 避免以连字符开头的文本被 terminal-notifier 误判为命令行选项。
+function sanitizeTerminalNotifierValue(value) {
+  const text = String(value ?? "");
+  return text.startsWith("-") ? ` ${text}` : text;
+}
+
+// 将 POSIX 绝对路径按平台无关方式转为标准 file:// URL，兼容 Windows 宿主机测试。
+function posixPathToFileUrl(rawPath) {
+  if (typeof rawPath !== "string") return "";
+  const trimmed = rawPath.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed) || !path.posix.isAbsolute(trimmed)) {
+    return "";
+  }
+  const normalized = path.posix.resolve(trimmed).replace(/^\/+/, "/");
+  const encoded = normalized
+    .split("/")
+    .map((seg, idx) => (idx === 0 ? "" : encodeURIComponent(seg)))
+    .join("/");
+  return `file://${encoded}`;
+}
+
+// 校验并规范化通知点击打开 URL，仅放行安全协议且拒绝前导连字符和控制字符。
+function normalizeTerminalNotifierOpenUrl(rawUrl) {
+  if (typeof rawUrl !== "string") return "";
+  const trimmed = rawUrl.trim();
+  if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return "";
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "";
+  }
+  if (!ALLOWED_NOTIFIER_URL_PROTOCOLS.has(parsed.protocol)) return "";
+  return parsed.toString();
+}
+
+// 脱敏并规整回退原因中的凭据与空白字符。
+function redactFallbackText(text) {
+  return String(text ?? "")
+    .replace(/\b(Bearer|Basic)\s+[^\s"',;]+/gi, "$1 ***")
+    .replace(/\b(?:ocx_data_|sk[-_]|AIza)[A-Za-z0-9_-]{8,}\b/g, "***")
+    .replace(/(["']?)\b(api[_-]?key|token|secret|password)\1(\s*[:=]\s*)(["']?)[^\s"',;&}]+\4/gi, "$1$2$1$3$4***$4")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// 提取 terminal-notifier 失败原因，优先 stderr 首行并避免泄露完整命令行。
+function sanitizeFallbackReason(err) {
+  if (err === null || err === undefined) return "";
+  const rawStderr = typeof err?.stderr === "string"
+    ? err.stderr
+    : (Buffer.isBuffer(err?.stderr) ? err.stderr.toString("utf8") : "");
+  const firstStderrLine = rawStderr
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (firstStderrLine) {
+    return redactFallbackText(firstStderrLine).slice(0, 120);
+  }
+
+  const rawMessage = err instanceof Error ? err.message : (typeof err === "string" ? err : "");
+  const isSubprocessErr = typeof err === "object" && (
+    typeof err.status === "number"
+    || typeof err.signal === "string"
+    || typeof err.code === "string"
+    || /^Command failed:/i.test(rawMessage.trim())
+  );
+  if (isSubprocessErr) {
+    if (typeof err.code === "string" && err.code.trim()) {
+      return redactFallbackText(err.code.trim()).slice(0, 120);
+    }
+    if (typeof err.signal === "string" && err.signal.trim()) {
+      return `signal ${err.signal.trim()}`.slice(0, 120);
+    }
+    if (typeof err.status === "number") {
+      return `exit code ${err.status}`;
+    }
+    return "command failed";
+  }
+
+  const firstMsgLine = rawMessage
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  if (!firstMsgLine) return "";
+  return redactFallbackText(firstMsgLine).slice(0, 120);
+}
+
+/**
+ * 查找 macOS 本机可用的 terminal-notifier 绝对路径。
+ * 显式传入 null 或空串时跳过探测并直接返回 null。
+ * @param {object} [options] 平台、环境变量与文件系统覆盖项。
+ * @returns {string | null}
+ */
+export function resolveTerminalNotifierBinary(options = {}) {
+  const platform = options.platform ?? process.platform;
+  if (platform !== "darwin") return null;
+
+  const pathMod = getPathModule(platform);
+  const env = options.env ?? process.env;
+  const statSync = options.statSync ?? fs.statSync;
+  const accessSync = options.accessSync ?? fs.accessSync;
+
+  if (options.terminalNotifierPath !== undefined) {
+    if (typeof options.terminalNotifierPath !== "string" || !options.terminalNotifierPath.trim()) {
+      return null;
+    }
+    const explicit = options.terminalNotifierPath.trim();
+    return isUsableBinaryFile(explicit, { platform, pathMod, statSync, accessSync }) ? explicit : null;
+  }
+
+  const candidates = [];
+  const envNotifier = getEnvCaseInsensitive(env, ["CLAUDE_MEM_TERMINAL_NOTIFIER"]);
+  if (envNotifier) candidates.push(envNotifier);
+  candidates.push("/opt/homebrew/bin/terminal-notifier", "/usr/local/bin/terminal-notifier");
+
+  const rawPathEnv = options.envPath !== undefined ? options.envPath : readMergedPathEnv(env, platform);
+  if (typeof rawPathEnv === "string" && rawPathEnv) {
+    for (const dir of rawPathEnv.split(":")) {
+      const cleanDir = dir.trim();
+      if (cleanDir && pathMod.isAbsolute(cleanDir)) {
+        candidates.push(pathMod.join(cleanDir, "terminal-notifier"));
+      }
+    }
+  }
+
+  const seen = new Set();
+  for (const rawCandidate of candidates) {
+    if (typeof rawCandidate !== "string") continue;
+    const candidate = rawCandidate.trim();
+    if (!candidate) continue;
+    const key = normalizePathKey(candidate, platform);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    if (isUsableBinaryFile(candidate, { platform, pathMod, statSync, accessSync })) {
+      return candidate;
+    }
+  }
+  return null;
+}
+
+/**
+ * 构造 macOS terminal-notifier 命令行参数数组，支持点击直接打开日志文件。
+ * @param {{ title?: string, subtitle?: string, body?: string, sound?: string, group?: string, openUrl?: string, openPath?: string }} [payload] 通知内容与点击动作。
+ * @returns {string[]}
+ */
+export function buildTerminalNotifierArgs(payload = {}) {
+  const {
+    title = "claude-mem",
+    subtitle = "",
+    body = "",
+    sound = "Basso",
+    group = "",
+    openUrl = "",
+    openPath = "",
+  } = payload ?? {};
+
+  const safeTitle = sanitizeTerminalNotifierValue(title || "claude-mem");
+  const safeBody = sanitizeTerminalNotifierValue(body || title || "claude-mem");
+  const args = ["-title", safeTitle, "-message", safeBody];
+
+  if (subtitle) {
+    args.push("-subtitle", sanitizeTerminalNotifierValue(subtitle));
+  }
+  if (sound) {
+    args.push("-sound", sanitizeTerminalNotifierValue(sound));
+  }
+  if (group) {
+    args.push("-group", sanitizeTerminalNotifierValue(group));
+  }
+
+  let resolvedOpenUrl = "";
+  if (typeof openUrl === "string" && openUrl.trim()) {
+    resolvedOpenUrl = normalizeTerminalNotifierOpenUrl(openUrl);
+  } else if (typeof openPath === "string" && openPath.trim()) {
+    resolvedOpenUrl = posixPathToFileUrl(openPath);
+  }
+  if (resolvedOpenUrl) {
+    args.push("-open", resolvedOpenUrl);
+  }
+  return args;
+}
+
 /**
  * 转义 XML 特殊字符并剔除非法控制字符。
  * @param {string} text 原始文本。
@@ -735,9 +919,9 @@ export function buildWindowsToastScript() {
 
 /**
  * 按当前操作系统发送桌面通知，并落实禁用、降级与抛错契约。
- * @param {{ title?: string, subtitle?: string, body?: string, sound?: string }} [payload] 通知正文。
- * @param {object} [options] 通知模式、严格标志、平台与执行器覆盖项。
- * @returns {{ delivered: boolean, skipped: boolean, degraded: boolean, reason?: string }}
+ * @param {{ title?: string, subtitle?: string, body?: string, sound?: string, group?: string, openUrl?: string, openPath?: string }} [payload] 通知正文与点击动作。
+ * @param {object} [options] 通知模式、严格标志、平台、默认点击目标与执行器覆盖项。
+ * @returns {{ delivered: boolean, skipped: boolean, degraded: boolean, reason?: string, channel?: string, fallbackReason?: string }}
  */
 export function sendNotification(payload = {}, options = {}) {
   const notifyMode = options.notifyMode ?? "auto";
@@ -760,11 +944,58 @@ export function sendNotification(payload = {}, options = {}) {
   }
 
   if (platform === "darwin") {
+    const notifierBin = resolveTerminalNotifierBinary({
+      platform,
+      env,
+      envPath: options.envPath,
+      terminalNotifierPath: options.terminalNotifierPath,
+      statSync: options.statSync,
+      accessSync: options.accessSync,
+    });
+    if (notifierBin) {
+      const hasPayloadOpen = Boolean(
+        (typeof payload?.openUrl === "string" && payload.openUrl.trim())
+        || (typeof payload?.openPath === "string" && payload.openPath.trim()),
+      );
+      const notifierPayload = {
+        ...(payload ?? {}),
+        ...(options.group && !payload?.group ? { group: options.group } : {}),
+        ...(!hasPayloadOpen && options.openUrl ? { openUrl: options.openUrl } : {}),
+        ...(!hasPayloadOpen && !options.openUrl && options.openPath ? { openPath: options.openPath } : {}),
+      };
+      try {
+        execFile(notifierBin, buildTerminalNotifierArgs(notifierPayload), {
+          env,
+          stdio: "pipe",
+          timeout: 5000,
+        });
+        return { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" };
+      } catch (notifierErr) {
+        // terminal-notifier 发送失败时回退到 osascript，两者都失败时抛出原始错误。
+        const fallbackReason = sanitizeFallbackReason(notifierErr);
+        try {
+          execFile("/usr/bin/osascript", buildOsascriptArgs(payload ?? {}), {
+            stdio: "pipe",
+            timeout: 5000,
+          });
+          return {
+            delivered: true,
+            skipped: false,
+            degraded: false,
+            channel: "osascript",
+            ...(fallbackReason ? { fallbackReason } : {}),
+          };
+        } catch {
+          throw notifierErr;
+        }
+      }
+    }
+
     execFile("/usr/bin/osascript", buildOsascriptArgs(payload ?? {}), {
       stdio: "pipe",
       timeout: 5000,
     });
-    return { delivered: true, skipped: false, degraded: false };
+    return { delivered: true, skipped: false, degraded: false, channel: "osascript" };
   }
 
   if (platform === "win32") {

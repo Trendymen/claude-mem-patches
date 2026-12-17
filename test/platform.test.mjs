@@ -8,6 +8,7 @@ import {
   atomicReplaceFile,
   buildOsascriptArgs,
   buildSubprocessEnv,
+  buildTerminalNotifierArgs,
   buildWindowsToastScript,
   escapeXml,
   getProcessCommandLine,
@@ -18,6 +19,7 @@ import {
   resolveBunBinary,
   resolveCanonicalPath,
   resolveStableNodeBinary,
+  resolveTerminalNotifierBinary,
   rotateLogIfNeeded,
   sendNotification,
   writeJsonAtomic,
@@ -508,23 +510,234 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
     { delivered: false, skipped: true, degraded: false, reason: "disabled" },
   );
 
-  // 2. macOS 调用 /usr/bin/osascript + buildOsascriptArgs。
+  // 2. macOS 未安装 terminal-notifier 时调用 /usr/bin/osascript + buildOsascriptArgs。
   let macCall = null;
   const macRes = sendNotification(
     { title: "测试标题", subtitle: "副标题", body: "正文", sound: "Glass" },
     {
       platform: "darwin",
       env: {},
+      terminalNotifierPath: null,
       execFile: (cmd, args, opts) => {
         macCall = { cmd, args, opts };
       },
     },
   );
   assert.equal(macRes.delivered, true);
+  assert.equal(macRes.channel, "osascript");
   assert.equal(macCall.cmd, "/usr/bin/osascript");
   assert.deepEqual(
     macCall.args,
     buildOsascriptArgs({ title: "测试标题", subtitle: "副标题", body: "正文", sound: "Glass" }),
+  );
+
+  // 2b. macOS 检测到 terminal-notifier 时优先使用它，保护前导连字符并校验 URL/路径；失败时安全回退 osascript。
+  const tnArgs = buildTerminalNotifierArgs({
+    title: "-紧急标题",
+    subtitle: "-副标题",
+    body: "-正文",
+    sound: "Basso",
+    group: "com.claude-mem.health-monitor.health",
+    openPath: "/Users/demo/.claude-mem/logs/health monitor.log",
+  });
+  assert.deepEqual(tnArgs, [
+    "-title",
+    " -紧急标题",
+    "-message",
+    " -正文",
+    "-subtitle",
+    " -副标题",
+    "-sound",
+    "Basso",
+    "-group",
+    "com.claude-mem.health-monitor.health",
+    "-open",
+    "file:///Users/demo/.claude-mem/logs/health%20monitor.log",
+  ]);
+
+  // POSIX 路径特殊字符（?、#、%、\、中文、前导双斜杠）跨平台稳定编码；非法/相对/Windows 路径被忽略。
+  const specialPathArgs = buildTerminalNotifierArgs({
+    title: "",
+    body: "",
+    openPath: "//evil.example/share/日志?a=1#frag%20\\tail.log",
+  });
+  assert.equal(specialPathArgs[1], "claude-mem");
+  assert.equal(specialPathArgs[3], "claude-mem");
+  assert.equal(
+    specialPathArgs[specialPathArgs.indexOf("-open") + 1],
+    "file:///evil.example/share/%E6%97%A5%E5%BF%97%3Fa%3D1%23frag%2520%5Ctail.log",
+  );
+  assert.equal(buildTerminalNotifierArgs({ title: "t", body: "b", openPath: "relative/a.log" }).includes("-open"), false);
+  assert.equal(buildTerminalNotifierArgs({ title: "t", body: "b", openPath: "C:\\Users\\demo\\a.log" }).includes("-open"), false);
+  assert.equal(buildTerminalNotifierArgs({ title: "t", body: "b", openPath: "/Users/demo/\x00bad.log" }).includes("-open"), false);
+
+  // openUrl 仅放行 file:/http:/https:，拦截危险协议、前导连字符与非法字符串（fail-closed 不退回 openPath）。
+  assert.equal(
+    buildTerminalNotifierArgs({ title: "t", body: "b", openUrl: "https://example.com/status" }).includes("https://example.com/status"),
+    true,
+  );
+  for (const badUrl of ["-execute", "javascript:alert(1)", "ssh://attacker.example/cmd", "smb://host/share", "not a url"]) {
+    const blockedArgs = buildTerminalNotifierArgs({
+      title: "t",
+      body: "b",
+      openUrl: badUrl,
+      openPath: "/Users/demo/fallback.log",
+    });
+    assert.equal(blockedArgs.includes("-open"), false, `应拦截非法 openUrl: ${badUrl}`);
+  }
+
+  // resolveTerminalNotifierBinary：覆盖 env 优先、/opt/homebrew、/usr/local、PATH、相对路径/目录/无权限/空串/去重。
+  const fakeStatFor = (allowedSet) => (p) => ({ isFile: () => allowedSet.has(p) });
+  const fakeAccessOk = () => {};
+  assert.equal(
+    resolveTerminalNotifierBinary({
+      platform: "darwin",
+      env: { CLAUDE_MEM_TERMINAL_NOTIFIER: "/custom/bin/terminal-notifier" },
+      statSync: fakeStatFor(new Set(["/custom/bin/terminal-notifier", "/opt/homebrew/bin/terminal-notifier"])),
+      accessSync: fakeAccessOk,
+    }),
+    "/custom/bin/terminal-notifier",
+  );
+  assert.equal(
+    resolveTerminalNotifierBinary({
+      platform: "darwin",
+      env: { CLAUDE_MEM_TERMINAL_NOTIFIER: "terminal-notifier" },
+      statSync: fakeStatFor(new Set(["/opt/homebrew/bin/terminal-notifier"])),
+      accessSync: fakeAccessOk,
+    }),
+    "/opt/homebrew/bin/terminal-notifier",
+  );
+  assert.equal(
+    resolveTerminalNotifierBinary({
+      platform: "darwin",
+      env: {},
+      statSync: fakeStatFor(new Set(["/usr/local/bin/terminal-notifier"])),
+      accessSync: fakeAccessOk,
+    }),
+    "/usr/local/bin/terminal-notifier",
+  );
+  const statLookups = [];
+  assert.equal(
+    resolveTerminalNotifierBinary({
+      platform: "darwin",
+      env: { CLAUDE_MEM_TERMINAL_NOTIFIER: "/opt/homebrew/bin//terminal-notifier", PATH: ".:relative/bin:/extra/bin" },
+      statSync: (p) => {
+        statLookups.push(p);
+        return { isFile: () => p === "/extra/bin/terminal-notifier" };
+      },
+      accessSync: fakeAccessOk,
+    }),
+    "/extra/bin/terminal-notifier",
+  );
+  // 规范化去重后不会重复 stat 等价路径，且不会探测相对 PATH 目录。
+  assert.equal(statLookups.filter((p) => p.includes("homebrew")).length, 1);
+  assert.equal(statLookups.some((p) => p.startsWith(".") || p.startsWith("relative")), false);
+  assert.equal(
+    resolveTerminalNotifierBinary({
+      platform: "darwin",
+      terminalNotifierPath: "/opt/homebrew/bin/terminal-notifier",
+      statSync: fakeStatFor(new Set(["/opt/homebrew/bin/terminal-notifier"])),
+      accessSync: () => {
+        const err = new Error("EACCES");
+        err.code = "EACCES";
+        throw err;
+      },
+    }),
+    null,
+  );
+  assert.equal(resolveTerminalNotifierBinary({ platform: "darwin", terminalNotifierPath: "" }), null);
+  assert.equal(
+    resolveTerminalNotifierBinary({
+      platform: "darwin",
+      terminalNotifierPath: "/opt/homebrew/bin",
+      statSync: () => ({ isFile: () => false }),
+      accessSync: fakeAccessOk,
+    }),
+    null,
+  );
+  assert.equal(resolveTerminalNotifierBinary({ platform: "win32" }), null);
+
+  // sendNotification：支持 envPath 透传，且 payload.openPath 不被默认 options.openUrl 覆盖。
+  let tnCall = null;
+  const tnRes = sendNotification(
+    { title: "告警", subtitle: "模型", body: "主端点异常", sound: "Basso", openPath: "/Users/demo/.claude-mem/logs/custom.log" },
+    {
+      platform: "darwin",
+      env: {},
+      envPath: "/custom/path/bin",
+      openUrl: "https://example.com/default",
+      group: "com.claude-mem.health-monitor.health",
+      statSync: fakeStatFor(new Set(["/custom/path/bin/terminal-notifier"])),
+      accessSync: fakeAccessOk,
+      execFile: (cmd, args, opts) => {
+        tnCall = { cmd, args, opts };
+      },
+    },
+  );
+  assert.equal(tnRes.delivered, true);
+  assert.equal(tnRes.channel, "terminal-notifier");
+  assert.equal(tnCall.cmd, "/custom/path/bin/terminal-notifier");
+  assert.equal(tnCall.args[tnCall.args.indexOf("-open") + 1], "file:///Users/demo/.claude-mem/logs/custom.log");
+
+  // 回退路径：stderr 多行（Buffer/string）优先取首行并脱敏，无 stderr 子进程报错仅给短状态不泄命令行，纯空白/null 省略字段。
+  const runFallbackCase = (thrownErr) => {
+    const calls = [];
+    const res = sendNotification(
+      { title: "告警", body: "正文" },
+      {
+        platform: "darwin",
+        env: {},
+        terminalNotifierPath: "/opt/homebrew/bin/terminal-notifier",
+        statSync: fakeStatFor(new Set(["/opt/homebrew/bin/terminal-notifier"])),
+        accessSync: fakeAccessOk,
+        execFile: (cmd) => {
+          calls.push(cmd);
+          if (calls.length === 1) throw thrownErr;
+        },
+      },
+    );
+    assert.equal(res.delivered, true);
+    assert.equal(res.channel, "osascript");
+    assert.deepEqual(calls, ["/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript"]);
+    return res;
+  };
+
+  const stderrBufErr = Object.assign(new Error("Command failed: /opt/homebrew/bin/terminal-notifier -open file:///Users/demo/a.log"), {
+    status: 3,
+    stderr: Buffer.from("\n  Could not request permission Bearer secret_token_12345\nsecond line\n"),
+  });
+  const resStderr = runFallbackCase(stderrBufErr);
+  assert.equal(resStderr.fallbackReason, "Could not request permission Bearer ***");
+
+  const noStderrSubprocErr = Object.assign(
+    new Error("Command failed: /opt/homebrew/bin/terminal-notifier -title secret -open file:///Users/demo/a.log"),
+    { status: 3, stderr: "" },
+  );
+  const resSubproc = runFallbackCase(noStderrSubprocErr);
+  assert.equal(resSubproc.fallbackReason, "exit code 3");
+
+  const leadNewlineErr = new Error("\nactual failure line\nmore details");
+  assert.equal(runFallbackCase(leadNewlineErr).fallbackReason, "actual failure line");
+  assert.equal("fallbackReason" in runFallbackCase(new Error("   \n  ")), false);
+  assert.equal("fallbackReason" in runFallbackCase(null), false);
+
+  // 两者都失败时保留原始 terminal-notifier 错误，不静默吞错。
+  assert.throws(
+    () => sendNotification(
+      { title: "告警", body: "正文" },
+      {
+        platform: "darwin",
+        env: {},
+        terminalNotifierPath: "/opt/homebrew/bin/terminal-notifier",
+        statSync: fakeStatFor(new Set(["/opt/homebrew/bin/terminal-notifier"])),
+        accessSync: fakeAccessOk,
+        execFile: (cmd) => {
+          if (cmd.endsWith("terminal-notifier")) throw new Error("notifier primary fail");
+          throw new Error("osascript secondary fail");
+        },
+      },
+    ),
+    /notifier primary fail/,
   );
 
   // 3. Windows 桌面会话固定调用 PowerShell 5.1 + 显式加载 ToastNotification + 内置 AUMID + 终止错误保护。
@@ -657,6 +870,7 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
       {
         platform: "darwin",
         env: {},
+        terminalNotifierPath: null,
         strict: false,
         execFile: () => {
           throw new Error("osascript failed");

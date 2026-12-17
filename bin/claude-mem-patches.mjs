@@ -197,7 +197,7 @@ const COMMAND_SPECS = {
   },
   "monitor test-notify": {
     booleans: new Set(["--json"]),
-    values: new Set(["--notify"]),
+    values: new Set(["--notify", "--data-dir", "--log-file"]),
   },
   "schedule install": {
     booleans: new Set(["--no-deploy", "--no-auto-patch", "--dry-run", "--json"]),
@@ -515,7 +515,9 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
   const stderr = io.stderr ?? ((text) => process.stderr.write(text));
   const env = io.env ?? process.env;
   const platform = io.platform ?? process.platform;
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
   const homeDir = resolveHomeDir(io, env, platform);
+  const sendNotify = io.sendNotification ?? sendNotification;
 
   try {
     if (!Array.isArray(argv) || argv.length === 0) {
@@ -577,8 +579,8 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
     const envDataDir = getEnvTrimmed(env, "CLAUDE_MEM_DATA_DIR");
     const envClaudeDir = getEnvTrimmed(env, "CLAUDE_CONFIG_DIR");
-    const dataDir = normalizeCliPath(opts.dataDir || envDataDir || path.join(homeDir, ".claude-mem"), platform);
-    const claudeDir = normalizeCliPath(opts.claudeDir || envClaudeDir || path.join(homeDir, ".claude"), platform);
+    const dataDir = normalizeCliPath(opts.dataDir || envDataDir || pathMod.join(homeDir, ".claude-mem"), platform);
+    const claudeDir = normalizeCliPath(opts.claudeDir || envClaudeDir || pathMod.join(homeDir, ".claude"), platform);
     const explicitClaudeDir = opts.claudeDir || envClaudeDir
       ? normalizeCliPath(opts.claudeDir || envClaudeDir, platform)
       : undefined;
@@ -742,6 +744,7 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
       const capturedWarnings = [];
       const enableAutoPatch = !opts.noAutoPatch && getEnvTrimmed(env, "CLAUDE_MEM_AUTO_PATCH") !== "false";
 
+      const notifyOpenPath = logFile || pathMod.join(dataDir, "logs", "health-monitor.log");
       const monitorDeps = {
         platform,
         homeDir,
@@ -751,7 +754,14 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
         relayPolicy,
         notifyMode,
         enableAutoPatch,
-        notify: (payload) => sendNotification(payload, { notifyMode, strict: false, platform, env }),
+        notify: (payload, extraOpts = {}) => sendNotify(payload, {
+          notifyMode,
+          strict: false,
+          platform,
+          env,
+          openPath: notifyOpenPath,
+          ...extraOpts,
+        }),
       };
 
       if (logFile) {
@@ -797,14 +807,22 @@ export async function runCli(argv = process.argv.slice(2), io = {}) {
 
     if (commandKey === "monitor test-notify") {
       const notifyMode = resolveNotifyMode(opts, env);
-      const res = sendNotification(
+      const notifyOpenPath = logFile || pathMod.join(dataDir, "logs", "health-monitor.log");
+      const res = sendNotify(
         {
           title: "claude-mem 预警测试通知",
           subtitle: "系统通知通道正常",
           body: "如果看到这条弹窗，说明 API 异常和恢复预警都能正常送达。",
           sound: "Glass",
         },
-        { notifyMode, strict: notifyMode !== "none", platform, env },
+        {
+          notifyMode,
+          strict: notifyMode !== "none",
+          platform,
+          env,
+          openPath: notifyOpenPath,
+          group: "com.claude-mem.health-monitor.test",
+        },
       );
       const payload = { ok: true, tested: true, ...res };
       if (opts.json) {

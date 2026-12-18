@@ -37,6 +37,12 @@ const DEFAULT_THRESHOLDS = Object.freeze({
 
 const LOG_LINE_RE = /^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\] \[(ERROR|WARN |INFO |DEBUG)\] \[([^\]]+)\] (.*)$/;
 const SESSION_TAG_RE = /\[(session-\d+)\]/;
+const EMPTY_RESPONSE_RE = /^Empty response from (.+?) \{([^}]*)\}$/;
+const FINISH_REASON_STOP_RE = /(?:^|,\s*)finishReason=stop(?=,|$)/;
+const SDK_API_USAGE_RE = /^(.+?) API usage \{([^}]*)\}$/;
+const SINGLE_TURN_CONTEXT_RE = /(?:^|,\s*)messagesInContext=1(?=,|$)/;
+const CACHED_INPUT_TOKENS_RE = /(?:^|,\s*)cachedInputTokens=([^,]*)/;
+const HARMLESS_EMPTY_USAGE_MAX_GAP_MS = 1000;
 const API_FAILURE_LOG_PATTERNS = [
   /\[ERROR\] \[SDK\s*\] .*(?:failed|empty response|reply was empty|usage limit|rate limit|auth|timeout)/i,
   /\[ERROR\] \[SESSION\] .*(?:Observer failed|Generator failed|Batch parked:)/i,
@@ -133,6 +139,28 @@ export function readFileTail(filePath, maxBytes) {
   }
 }
 
+// 判断当前行是否为单轮对话观察器的无害空响应。
+function isHarmlessSingleTurnEmptyResponse(match, ts, nextLine) {
+  if (match[2].trim() !== "ERROR" || match[3].trim() !== "SDK") return false;
+  const emptyMatch = EMPTY_RESPONSE_RE.exec(match[4]);
+  if (!emptyMatch || !FINISH_REASON_STOP_RE.test(emptyMatch[2]) || typeof nextLine !== "string") return false;
+
+  const nextMatch = LOG_LINE_RE.exec(nextLine);
+  if (!nextMatch || nextMatch[2].trim() !== "INFO" || nextMatch[3].trim() !== "SDK") return false;
+
+  const nextTs = parseLogTimestampMs(nextMatch[1]);
+  if (nextTs === null || nextTs < ts || nextTs - ts > HARMLESS_EMPTY_USAGE_MAX_GAP_MS) return false;
+
+  const usageMatch = SDK_API_USAGE_RE.exec(nextMatch[4]);
+  if (!usageMatch || usageMatch[1] !== emptyMatch[1]) return false;
+
+  const usageMeta = usageMatch[2];
+  if (!SINGLE_TURN_CONTEXT_RE.test(usageMeta)) return false;
+
+  const cachedMatch = CACHED_INPUT_TOKENS_RE.exec(usageMeta);
+  return !cachedMatch || cachedMatch[1].trim() === "0";
+}
+
 // 统计日志文本中时间窗口内的 API 异常条数，并合并同会话短窗重复行。
 export function countRecentApiErrorsInText(
   text,
@@ -143,11 +171,14 @@ export function countRecentApiErrorsInText(
 ) {
   const cutoff = nowMs - windowMs;
   const events = [];
-  for (const line of text.split(/\r?\n/)) {
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
     const match = LOG_LINE_RE.exec(line);
     if (!match) continue;
     const ts = parseLogTimestampMs(match[1]);
     if (ts === null || ts < cutoff || ts > nowMs + 60_000) continue;
+    if (isHarmlessSingleTurnEmptyResponse(match, ts, lines[i + 1])) continue;
     if (!API_FAILURE_LOG_PATTERNS.some((re) => re.test(line))) continue;
     const sessionKey = SESSION_TAG_RE.exec(match[4])?.[1] ?? "global";
     events.push({ ts, sessionKey, message: redactSecrets(match[4], extraSecrets).slice(0, 140) });

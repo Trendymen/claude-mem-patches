@@ -334,6 +334,173 @@ test("日志窗口捕获传输层瞬断并对同会话短窗重复日志去重",
   assert.ok(parseLogTimestampMs("2026-12-10 11:58:00.000") !== null);
 });
 
+test("日志窗口过滤单轮对话观察器的正常空响应（含别名模型与省略 cachedInputTokens）", () => {
+  const harmlessLog = [
+    // 同毫秒、带 cachedInputTokens=0。
+    "[2026-12-10 11:55:00.100] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+    "[2026-12-10 11:55:00.100] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=40, totalTokens=1240, messagesInContext=1, clientAttemptId=attempt-1}",
+    // 服务端返回模型别名不同、不含 cachedInputTokens 字段、时间差恰好 1000ms。
+    "[2026-12-10 11:56:00.000] [ERROR] [SDK   ] Empty response from Custom OpenAI {model=gpt-4.1-mini, finishReason=stop}",
+    "[2026-12-10 11:56:01.000] [INFO ] [SDK   ] Custom OpenAI API usage {model=example-model-served, inputTokens=980, outputTokens=18, totalTokens=998, messagesInContext=1, clientAttemptId=attempt-2}",
+    // 第三条同样为正常跳过，即使超过告警阈值 3 次也不应触发。
+    "[2026-12-10 11:57:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=gpt-4.1-pro, finishReason=stop}",
+    "[2026-12-10 11:57:00.050] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model-alias, inputTokens=500, cachedInputTokens=0, outputTokens=12, totalTokens=512, messagesInContext=1}",
+  ].join("\r\n");
+
+  const harmlessRes = countRecentApiErrorsInText(harmlessLog, BASE_NOW, 10 * 60_000);
+  assert.equal(harmlessRes.count, 0);
+  assert.equal(harmlessRes.latestError, null);
+
+  // 混入一条真实异常时，只保留真实异常计数与最近错误信息。
+  const mixedLog = [
+    harmlessLog,
+    "[2026-12-10 11:58:00.000] [ERROR] [SDK   ] OpenAI-compatible request failed: HTTP 502 Bad Gateway",
+  ].join("\n");
+  const mixedRes = countRecentApiErrorsInText(mixedLog, BASE_NOW, 10 * 60_000);
+  assert.equal(mixedRes.count, 1);
+  assert.match(mixedRes.latestError.message, /HTTP 502/);
+});
+
+test("日志窗口保留真实空响应与各类 API 异常计数", () => {
+  const cases = [
+    {
+      name: "多轮上下文 messagesInContext=2",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=2400, cachedInputTokens=0, outputTokens=30, messagesInContext=2}",
+      ],
+    },
+    {
+      name: "多轮上下文 messagesInContext=10 不误匹配 1",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=5400, cachedInputTokens=0, outputTokens=30, messagesInContext=10}",
+      ],
+    },
+    {
+      name: "非法小数 messagesInContext=1.5 不误匹配 1",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=30, messagesInContext=1.5}",
+      ],
+    },
+    {
+      name: "finishReason=stop-timeout 异常复合值不误匹配 stop",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop-timeout}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "finishReason=length 截断空响应",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=length}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=4096, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "finishReason=error 异常空响应",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=error}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=0, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "缺少 finishReason 字段",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=0, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "缺少紧邻的 API usage 行（文件末尾）",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+      ],
+    },
+    {
+      name: "中间插入其他日志导致不紧邻",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SESSION] [session-9] Unrelated info line",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "下一行级别不是 INFO",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [DEBUG] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "下一行组件不是 SDK",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SESSION] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "下一行 label 不一致",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenRouter API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "时间差超过 1000ms",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:01.001] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "下一行时间戳倒退小于当前行",
+      lines: [
+        "[2026-12-10 11:55:00.500] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.499] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=0, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "cachedInputTokens 非 0",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=5200, cachedInputTokens=4096, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "cachedInputTokens=NaN 非法值不按缺失放行",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=NaN, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "cachedInputTokens=-1 负数不按缺失放行",
+      lines: [
+        "[2026-12-10 11:55:00.000] [ERROR] [SDK   ] Empty response from OpenAI-compatible {model=example-model, finishReason=stop}",
+        "[2026-12-10 11:55:00.000] [INFO ] [SDK   ] OpenAI-compatible API usage {model=example-model, inputTokens=1200, cachedInputTokens=-1, outputTokens=10, messagesInContext=1}",
+      ],
+    },
+    {
+      name: "其他 SDK/SESSION 报错（Gemini/OpenRouter/HTTP 502/timeout/auth）",
+      expectedCount: 5,
+      lines: [
+        "[2026-12-10 11:51:00.000] [ERROR] [SDK   ] Gemini request failed: User location is not supported",
+        "[2026-12-10 11:52:00.000] [ERROR] [SDK   ] OpenRouter request failed: rate limit exceeded",
+        "[2026-12-10 11:53:00.000] [ERROR] [SDK   ] OpenAI-compatible request failed: HTTP 502",
+        "[2026-12-10 11:54:00.000] [ERROR] [SDK   ] OpenAI-compatible request timeout after 30000ms",
+        "[2026-12-10 11:55:00.000] [ERROR] [SESSION] [session-5] Observer failed {error=auth invalid}",
+      ],
+    },
+  ];
+
+  for (const item of cases) {
+    const { count } = countRecentApiErrorsInText(item.lines.join("\n"), BASE_NOW, 10 * 60_000);
+    assert.equal(count, item.expectedCount ?? 1, `场景应保留报警计数: ${item.name}`);
+  }
+});
+
 test("sendMacNotification 使用 -- 隔离参数防止选项注入", () => {
   const args = buildOsascriptArgs({ title: "-e", subtitle: "sub", body: "body", sound: "Basso" });
   assert.equal(args[0], "-e");

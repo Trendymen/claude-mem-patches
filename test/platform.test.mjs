@@ -680,8 +680,9 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
   assert.equal(tnCall.args[tnCall.args.indexOf("-open") + 1], "file:///Users/demo/.claude-mem/logs/custom.log");
 
   // 回退路径：stderr 多行（Buffer/string）优先取首行并脱敏，无 stderr 子进程报错仅给短状态不泄命令行，纯空白/null 省略字段。
-  const runFallbackCase = (thrownErr) => {
+  const runFallbackCase = (thrownErr, { expectRetry = false } = {}) => {
     const calls = [];
+    const sleeps = [];
     const res = sendNotification(
       { title: "告警", body: "正文" },
       {
@@ -690,15 +691,26 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
         terminalNotifierPath: "/opt/homebrew/bin/terminal-notifier",
         statSync: fakeStatFor(new Set(["/opt/homebrew/bin/terminal-notifier"])),
         accessSync: fakeAccessOk,
+        sleepMs: (ms) => sleeps.push(ms),
         execFile: (cmd) => {
           calls.push(cmd);
-          if (calls.length === 1) throw thrownErr;
+          if (cmd.endsWith("terminal-notifier")) throw thrownErr;
         },
       },
     );
     assert.equal(res.delivered, true);
     assert.equal(res.channel, "osascript");
-    assert.deepEqual(calls, ["/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript"]);
+    if (expectRetry) {
+      assert.deepEqual(calls, [
+        "/opt/homebrew/bin/terminal-notifier",
+        "/opt/homebrew/bin/terminal-notifier",
+        "/usr/bin/osascript",
+      ]);
+      assert.deepEqual(sleeps, [500]);
+    } else {
+      assert.deepEqual(calls, ["/opt/homebrew/bin/terminal-notifier", "/usr/bin/osascript"]);
+      assert.deepEqual(sleeps, []);
+    }
     return res;
   };
 
@@ -706,14 +718,14 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
     status: 3,
     stderr: Buffer.from("\n  Could not request permission Bearer secret_token_12345\nsecond line\n"),
   });
-  const resStderr = runFallbackCase(stderrBufErr);
+  const resStderr = runFallbackCase(stderrBufErr, { expectRetry: true });
   assert.equal(resStderr.fallbackReason, "Could not request permission Bearer ***");
 
   const noStderrSubprocErr = Object.assign(
     new Error("Command failed: /opt/homebrew/bin/terminal-notifier -title secret -open file:///Users/demo/a.log"),
     { status: 3, stderr: "" },
   );
-  const resSubproc = runFallbackCase(noStderrSubprocErr);
+  const resSubproc = runFallbackCase(noStderrSubprocErr, { expectRetry: true });
   assert.equal(resSubproc.fallbackReason, "exit code 3");
 
   const leadNewlineErr = new Error("\nactual failure line\nmore details");
@@ -893,4 +905,147 @@ test("sendNotification 严格落实 macOS、Windows PowerShell 5.1 Toast、Linux
     ),
     /toast failed/,
   );
+});
+
+test("sendNotification 在 macOS terminal-notifier 冷启动竞态与超时时重试一次，不可重试错误直接回退", () => {
+  const notifierPath = "/opt/homebrew/bin/terminal-notifier";
+  const baseOpts = {
+    platform: "darwin",
+    env: {},
+    terminalNotifierPath: notifierPath,
+    statSync: (p) => ({ isFile: () => p === notifierPath }),
+    accessSync: () => {},
+  };
+
+  // 1. 首次退出码 3（或 4/5）等待 500ms 后第二次成功，返回 terminal-notifier 且不回退 osascript。
+  for (const status of [3, 4, 5]) {
+    const calls = [];
+    const sleeps = [];
+    const res = sendNotification(
+      { title: "告警", body: "正文" },
+      {
+        ...baseOpts,
+        sleepMs: (ms) => sleeps.push(ms),
+        execFile: (cmd) => {
+          calls.push(cmd);
+          if (calls.length === 1) {
+            throw Object.assign(new Error("Command failed"), { status, stderr: "" });
+          }
+        },
+      },
+    );
+    assert.deepEqual(res, { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" });
+    assert.deepEqual(calls, [notifierPath, notifierPath]);
+    assert.deepEqual(sleeps, [500]);
+  }
+
+  // 2. 首次 ETIMEDOUT 等待 500ms 后第二次成功，返回 terminal-notifier 且不回退 osascript。
+  {
+    const calls = [];
+    const sleeps = [];
+    const res = sendNotification(
+      { title: "告警", body: "正文" },
+      {
+        ...baseOpts,
+        sleepMs: (ms) => sleeps.push(ms),
+        execFile: (cmd) => {
+          calls.push(cmd);
+          if (calls.length === 1) {
+            throw Object.assign(new Error("ETIMEDOUT"), { code: "ETIMEDOUT" });
+          }
+        },
+      },
+    );
+    assert.deepEqual(res, { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" });
+    assert.deepEqual(calls, [notifierPath, notifierPath]);
+    assert.deepEqual(sleeps, [500]);
+  }
+
+  // 3. 两次均退出码 3 失败后回退 osascript，fallbackReason 取最终失败原因；若 osascript 也失败则抛出最终错误。
+  {
+    const calls = [];
+    const sleeps = [];
+    let notifierAttempts = 0;
+    const res = sendNotification(
+      { title: "告警", body: "正文" },
+      {
+        ...baseOpts,
+        sleepMs: (ms) => sleeps.push(ms),
+        execFile: (cmd) => {
+          calls.push(cmd);
+          if (cmd === notifierPath) {
+            notifierAttempts += 1;
+            if (notifierAttempts === 1) {
+              throw Object.assign(new Error("first attempt"), { status: 3, stderr: "first transient failure" });
+            }
+            throw Object.assign(new Error("second attempt"), { status: 3, stderr: "final persistent failure" });
+          }
+        },
+      },
+    );
+    assert.deepEqual(res, {
+      delivered: true,
+      skipped: false,
+      degraded: false,
+      channel: "osascript",
+      fallbackReason: "final persistent failure",
+    });
+    assert.deepEqual(calls, [notifierPath, notifierPath, "/usr/bin/osascript"]);
+    assert.deepEqual(sleeps, [500]);
+  }
+
+  {
+    const calls = [];
+    const sleeps = [];
+    let notifierAttempts = 0;
+    assert.throws(
+      () => sendNotification(
+        { title: "告警", body: "正文" },
+        {
+          ...baseOpts,
+          sleepMs: (ms) => sleeps.push(ms),
+          execFile: (cmd) => {
+            calls.push(cmd);
+            if (cmd === notifierPath) {
+              notifierAttempts += 1;
+              if (notifierAttempts === 1) {
+                throw Object.assign(new Error("notifier first fail"), { status: 3 });
+              }
+              throw Object.assign(new Error("notifier final fail"), { status: 3 });
+            }
+            throw new Error("osascript secondary fail");
+          },
+        },
+      ),
+      /notifier final fail/,
+    );
+    assert.deepEqual(calls, [notifierPath, notifierPath, "/usr/bin/osascript"]);
+    assert.deepEqual(sleeps, [500]);
+  }
+
+  // 4. 不可重试错误（退出码 1/2、ENOENT、EACCES）不等待不重试，直接回退 osascript。
+  for (const err of [
+    Object.assign(new Error("exit 1"), { status: 1, stderr: "" }),
+    Object.assign(new Error("exit 2"), { status: 2, stderr: "" }),
+    Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }),
+    Object.assign(new Error("spawn EACCES"), { code: "EACCES" }),
+  ]) {
+    const calls = [];
+    const sleeps = [];
+    const res = sendNotification(
+      { title: "告警", body: "正文" },
+      {
+        ...baseOpts,
+        sleepMs: (ms) => sleeps.push(ms),
+        execFile: (cmd) => {
+          calls.push(cmd);
+          if (cmd === notifierPath) throw err;
+        },
+      },
+    );
+    assert.equal(res.delivered, true);
+    assert.equal(res.channel, "osascript");
+    assert.deepEqual(calls, [notifierPath, "/usr/bin/osascript"]);
+    assert.deepEqual(sleeps, []);
+  }
 });

@@ -10,6 +10,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const WINDOWS_RETRY_DELAYS_MS = [50, 100, 200, 400];
+const TERMINAL_NOTIFIER_RETRY_DELAY_MS = 500;
+const RETRYABLE_TERMINAL_NOTIFIER_STATUSES = new Set([3, 4, 5]);
 const DEFAULT_LOG_MAX_BYTES = 5 * 1024 * 1024;
 const DEFAULT_LOG_KEEP_FILES = 3;
 const WINDOWS_TOAST_AUMID = "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe";
@@ -781,6 +783,13 @@ function sanitizeFallbackReason(err) {
   return redactFallbackText(firstMsgLine).slice(0, 120);
 }
 
+// 判断 terminal-notifier 报错是否属于可重试的冷启动竞态或超时。
+function isRetryableTerminalNotifierError(err) {
+  if (!err || typeof err !== "object") return false;
+  if (err.code === "ETIMEDOUT") return true;
+  return typeof err.status === "number" && RETRYABLE_TERMINAL_NOTIFIER_STATUSES.has(err.status);
+}
+
 /**
  * 查找 macOS 本机可用的 terminal-notifier 绝对路径。
  * 显式传入 null 或空串时跳过探测并直接返回 null。
@@ -933,6 +942,7 @@ export function sendNotification(payload = {}, options = {}) {
   const platform = options.platform ?? process.platform;
   const env = options.env ?? process.env;
   const execFile = options.execFile ?? execFileSync;
+  const sleepMs = options.sleepMs ?? syncSleepMs;
 
   const isCi = getEnvCaseInsensitive(env, ["CI"]).toLowerCase() === "true"
     || getEnvCaseInsensitive(env, ["GITHUB_ACTIONS"]).toLowerCase() === "true";
@@ -963,16 +973,28 @@ export function sendNotification(payload = {}, options = {}) {
         ...(!hasPayloadOpen && options.openUrl ? { openUrl: options.openUrl } : {}),
         ...(!hasPayloadOpen && !options.openUrl && options.openPath ? { openPath: options.openPath } : {}),
       };
+      const notifierArgs = buildTerminalNotifierArgs(notifierPayload);
+      const runTerminalNotifier = () => execFile(notifierBin, notifierArgs, {
+        env,
+        stdio: "pipe",
+        timeout: 5000,
+      });
       try {
-        execFile(notifierBin, buildTerminalNotifierArgs(notifierPayload), {
-          env,
-          stdio: "pipe",
-          timeout: 5000,
-        });
+        runTerminalNotifier();
         return { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" };
-      } catch (notifierErr) {
-        // terminal-notifier 发送失败时回退到 osascript，两者都失败时抛出原始错误。
-        const fallbackReason = sanitizeFallbackReason(notifierErr);
+      } catch (firstErr) {
+        let lastErr = firstErr;
+        if (isRetryableTerminalNotifierError(firstErr)) {
+          sleepMs(TERMINAL_NOTIFIER_RETRY_DELAY_MS);
+          try {
+            runTerminalNotifier();
+            return { delivered: true, skipped: false, degraded: false, channel: "terminal-notifier" };
+          } catch (retryErr) {
+            lastErr = retryErr;
+          }
+        }
+        // terminal-notifier 发送失败时回退到 osascript，两者都失败时抛出最终错误。
+        const fallbackReason = sanitizeFallbackReason(lastErr);
         try {
           execFile("/usr/bin/osascript", buildOsascriptArgs(payload ?? {}), {
             stdio: "pipe",
@@ -986,7 +1008,7 @@ export function sendNotification(payload = {}, options = {}) {
             ...(fallbackReason ? { fallbackReason } : {}),
           };
         } catch {
-          throw notifierErr;
+          throw lastErr;
         }
       }
     }

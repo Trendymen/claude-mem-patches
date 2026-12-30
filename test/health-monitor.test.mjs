@@ -1179,3 +1179,105 @@ test("runMonitorOnce 透传 patch/health 分组并按平台归一化默认与相
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("runMonitorOnce 在 terminal-notifier 回退 osascript 时记录 WARN，未安装直走 osascript 不打 WARN", async () => {
+  const makePatchResult = () => ({
+    patchedFiles: [{ path: "/Users/demo/worker-service.cjs" }],
+    restartResult: { ok: true, newPid: 9999 },
+    incompatibleFiles: [],
+    errors: [],
+    nextPatchState: {
+      files: {},
+      lastRestartAt: BASE_NOW,
+      lastRestartAttemptAt: BASE_NOW,
+      pendingRestart: false,
+      pendingRestartOldPid: null,
+      lastPatchErrorNotifyAt: 0,
+      notifiedIncompatibleHashes: {},
+      lastCheckedAt: BASE_NOW,
+    },
+  });
+
+  // 1. patch 与 alert 通知回退到 osascript（含 fallbackReason）时，均输出 [WARN]。
+  const alertWarns = [];
+  await runMonitorOnce({
+    platform: "darwin",
+    dataDir: "/Users/demo/.claude-mem",
+    statePath: "/Users/demo/.claude-mem/state/health-monitor-state.json",
+    nowMs: BASE_NOW,
+    enableAutoPatch: true,
+    readAutoPatchControl: () => ({ paused: false }),
+    readState: () => ({ status: "ok", lastAlertAt: 0, lastAlertSignature: "" }),
+    saveState: () => {},
+    reconcilePatch: async () => makePatchResult(),
+    collect: async () => healthySnapshot({ workerHealth: { ok: false, status: null, error: "ECONNREFUSED" } }),
+    log: () => {},
+    logError: (line) => alertWarns.push(line),
+    sendNotification: () => ({
+      delivered: true,
+      skipped: false,
+      degraded: false,
+      channel: "osascript",
+      fallbackReason: "exit code 3",
+    }),
+  });
+  assert.equal(alertWarns.length, 2);
+  for (const line of alertWarns) {
+    assert.match(line, /\[WARN\]/);
+    assert.match(line, /terminal-notifier/);
+    assert.match(line, /osascript/);
+    assert.match(line, /exit code 3/);
+  }
+
+  // 2. recovery 通知回退到 osascript（含 fallbackReason）时，输出 [WARN]。
+  const recoveryWarns = [];
+  await runMonitorOnce({
+    platform: "darwin",
+    dataDir: "/Users/demo/.claude-mem",
+    statePath: "/Users/demo/.claude-mem/state/health-monitor-state.json",
+    nowMs: BASE_NOW,
+    enableAutoPatch: false,
+    readAutoPatchControl: () => ({ paused: false }),
+    readState: () => ({ status: "alerting", lastAlertAt: BASE_NOW - 60_000, lastAlertSignature: "worker_down" }),
+    saveState: () => {},
+    collect: async () => healthySnapshot(),
+    log: () => {},
+    logError: (line) => recoveryWarns.push(line),
+    sendNotification: () => ({
+      delivered: true,
+      skipped: false,
+      degraded: false,
+      channel: "osascript",
+      fallbackReason: "exit code 3",
+    }),
+  });
+  assert.equal(recoveryWarns.length, 1);
+  assert.match(recoveryWarns[0], /\[WARN\]/);
+  assert.match(recoveryWarns[0], /terminal-notifier/);
+  assert.match(recoveryWarns[0], /osascript/);
+  assert.match(recoveryWarns[0], /exit code 3/);
+
+  // 3. 未安装 terminal-notifier 直接走 osascript（无 fallbackReason）时，不输出 [WARN]。
+  const noFallbackWarns = [];
+  await runMonitorOnce({
+    platform: "darwin",
+    dataDir: "/Users/demo/.claude-mem",
+    statePath: "/Users/demo/.claude-mem/state/health-monitor-state.json",
+    nowMs: BASE_NOW,
+    enableAutoPatch: true,
+    readAutoPatchControl: () => ({ paused: false }),
+    readState: () => ({ status: "ok", lastAlertAt: 0, lastAlertSignature: "" }),
+    saveState: () => {},
+    reconcilePatch: async () => makePatchResult(),
+    collect: async () => healthySnapshot({ workerHealth: { ok: false, status: null, error: "ECONNREFUSED" } }),
+    log: () => {},
+    logError: (line) => noFallbackWarns.push(line),
+    sendNotification: () => ({
+      delivered: true,
+      skipped: false,
+      degraded: false,
+      channel: "osascript",
+    }),
+  });
+  assert.deepEqual(noFallbackWarns, []);
+});

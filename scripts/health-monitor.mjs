@@ -721,6 +721,22 @@ export function buildPatchNotifications(patchResult, nowMs, options = {}) {
   return notifications;
 }
 
+// 在通知降级或回退到 osascript 时记录告警，未安装 terminal-notifier 时不打告警。
+function logNotificationWarning(logError, ts, title, notifyRes) {
+  if (!notifyRes) return;
+  if (notifyRes.degraded === true) {
+    logError(
+      `[${new Date(ts).toISOString()}] [WARN] 通知降级为仅日志（${notifyRes.reason || "无桌面通道"}）: ${title}`,
+    );
+    return;
+  }
+  if (notifyRes.channel === "osascript" && notifyRes.fallbackReason) {
+    logError(
+      `[${new Date(ts).toISOString()}] [WARN] terminal-notifier 失败已回退 osascript（${notifyRes.fallbackReason}）: ${title}`,
+    );
+  }
+}
+
 /**
  * 执行一轮巡检，先检查升级补丁再采集健康状态并落盘。
  * 补丁异常与健康巡检互相隔离，通知失败时不覆盖原始异常。
@@ -828,11 +844,7 @@ export async function runMonitorOnce(deps = {}) {
           logError(`[${new Date(patchNowMs).toISOString()}] [WARN] 发送补丁通知失败: ${formatErrorMessage(patchNotifyErr)}`);
           continue;
         }
-        if (notifyRes && notifyRes.degraded === true) {
-          logError(
-            `[${new Date(patchNowMs).toISOString()}] [WARN] 通知降级为仅日志（${notifyRes.reason || "无桌面通道"}）: ${item.payload.title}`,
-          );
-        }
+        logNotificationWarning(logError, patchNowMs, item.payload.title, notifyRes);
         if (nextWorkerPatchState && item.markIncompatibleHashes) {
           for (const hash of item.markIncompatibleHashes) {
             nextWorkerPatchState.notifiedIncompatibleHashes[hash] = patchNowMs;
@@ -872,11 +884,7 @@ export async function runMonitorOnce(deps = {}) {
       }
       throw notifyErr;
     }
-    if (notifyRes && notifyRes.degraded === true) {
-      logError(
-        `[${new Date(snapshot.nowMs).toISOString()}] [WARN] 通知降级为仅日志（${notifyRes.reason || "无桌面通道"}）: ${action.title}`,
-      );
-    }
+    logNotificationWarning(logError, snapshot.nowMs, action.title, notifyRes);
     saveState(statePath, mergedNextState);
     log(`[${new Date(snapshot.nowMs).toISOString()}] [${action.type.toUpperCase()}] ${action.title}: ${action.body}`);
     return { issues, nextState: mergedNextState, action, patchResult };
